@@ -1,0 +1,61 @@
+{
+  "fires_australia_west.pmtiles": {
+    "totalSize": 129753335,
+    "chunkSize": 94371840,
+    "chunks": [
+      "chunks/fires_australia_west.pmtiles.00",
+      "chunks/fires_australia_west.pmtiles.01"
+    ]
+  },
+  "fires_canada.pmtiles": {
+    "totalSize": 101843808,
+    "chunkSize": 94371840,
+    "chunks": [
+      "chunks/fires_canada.pmtiles.00",
+      "chunks/fires_canada.pmtiles.01"
+    ]
+  },
+  "fires_gwis_2002_2007.pmtiles": {
+    "totalSize": 451094355,
+    "chunkSize": 94371840,
+    "chunks": [
+      "chunks/fires_gwis_2002_2007.pmtiles.00",
+      "chunks/fires_gwis_2002_2007.pmtiles.01",
+      "chunks/fires_gwis_2002_2007.pmtiles.02",
+      "chunks/fires_gwis_2002_2007.pmtiles.03",
+      "chunks/fires_gwis_2002_2007.pmtiles.04"
+    ]
+  },
+  "fires_gwis_2008_2013.pmtiles": {
+    "totalSize": 419202835,
+    "chunkSize": 94371840,
+    "chunks": [
+      "chunks/fires_gwis_2008_2013.pmtiles.00",
+      "chunks/fires_gwis_2008_2013.pmtiles.01",
+      "chunks/fires_gwis_2008_2013.pmtiles.02",
+      "chunks/fires_gwis_2008_2013.pmtiles.03",
+      "chunks/fires_gwis_2008_2013.pmtiles.04"
+    ]
+  },
+  "fires_gwis_2014_2019.pmtiles": {
+    "totalSize": 386733373,
+    "chunkSize": 94371840,
+    "chunks": [
+      "chunks/fires_gwis_2014_2019.pmtiles.00",
+      "chunks/fires_gwis_2014_2019.pmtiles.01",
+      "chunks/fires_gwis_2014_2019.pmtiles.02",
+      "chunks/fires_gwis_2014_2019.pmtiles.03",
+      "chunks/fires_gwis_2014_2019.pmtiles.04"
+    ]
+  },
+  "fires_gwis_2020_2025.pmtiles": {
+    "totalSize": 363912942,
+    "chunkSize": 94371840,
+    "chunks": [
+      "chunks/fires_gwis_2020_2025.pmtiles.00",
+      "chunks/fires_gwis_2020_2025.pmtiles.01",
+      "chunks/fires_gwis_2020_2025.pmtiles.02",
+      "chunks/fires_gwis_2020_2025.pmtiles.03"
+    ]
+  }
+}

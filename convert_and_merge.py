@@ -120,7 +120,7 @@ def main():
                     continue
                 
                 alarm_str = row['alarm_str']
-                se = 4 # Default to Winter (4)
+                se = 0  # Default to Unknown (0) when date is missing
                 if alarm_str and len(alarm_str) >= 7:
                     try:
                         m = int(alarm_str[5:7])
@@ -130,6 +130,8 @@ def main():
                             se = 2      # Summer
                         elif 9 <= m <= 11:
                             se = 3      # Fall
+                        elif m in (12, 1, 2):
+                            se = 4      # Winter
                     except:
                         pass
 

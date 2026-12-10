@@ -3,26 +3,21 @@ maplibregl.prewarm();
 maplibregl.workerCount = Math.max(2, navigator.hardwareConcurrency || 2);
 
 // ---- Global State ----
-let allFeatures = [];       // raw GeoJSON features (contains fires_lowres.geojson at startup)
-let loadedMidres = [];      // mid-res perimeters loaded state-by-state
-let loadedHighres = [];     // high-res perimeters loaded state-by-state
-let loadedMidStates = {};   // tracker for midres loading states
-let loadedHighStates = {};  // tracker for highres loading states
+let allFeatures = [];       // lightweight metadata index from fires_index.json (for stats & search)
 let currentPopup = null;
-let currentBasemap = 'dark';
+let currentBasemap = 'satellite';
 let colorMode = 'decade';
 let opacityVal = 0.65;
 let currentUnits = 'imperial'; // 'imperial' | 'metric'
-let activeFilters = { yearMin: 1870, yearMax: 2025, cause: 'all', size: 0 };
+let activeFilters = { yearMin: 1870, yearMax: 2026, size: 0 };
 let filteredCount = 0;
 let filteredAcres = 0;
 let filteredLargest = '';
 let dataLoaded = false;
-let loadedStates = {};
 let terrainMode = 'off';
 let terrainExaggeration = 1.5;
 let currentProjection = 'mercator'; // 'mercator' | 'globe'
-let currentBorders = 'state';
+let currentBorders = 'county';
 
 // ---- Settings Persistence ----
 function saveSettings() {
@@ -48,7 +43,7 @@ function loadSettings() {
       if (s.units) currentUnits = s.units;
       if (s.basemap) currentBasemap = s.basemap;
       if (s.opacity !== undefined) opacityVal = s.opacity;
-      if (s.colorMode) colorMode = s.colorMode;
+      if (s.colorMode) colorMode = s.colorMode === 'cause' ? 'decade' : s.colorMode;
       if (s.projection) currentProjection = s.projection;
       if (s.borders) currentBorders = s.borders;
       if (s.terrain !== undefined) {
@@ -70,16 +65,6 @@ let clickFeatures = [];
 let clickIndex = 0;
 let currentPopupLngLat = null;
 let currentCounty = ''; // fetched on click
-
-// ---- Cause labels ----
-const CAUSE_LABELS = {
-  1: 'Lightning', 2: 'Equipment', 3: 'Smoking', 4: 'Campfire',
-  5: 'Debris', 6: 'Railroad', 7: 'Arson', 8: 'Playing w/Fire',
-  9: 'Miscellaneous', 10: 'Vehicle', 11: 'Power Line',
-  12: 'Firefighter Training', 13: 'Non-FF Training',
-  14: 'Unknown', 15: 'Structure', 16: 'Aircraft',
-  17: 'Esc. Prescribed Burn', 18: 'Illegal Campfire', 19: 'Other'
-};
 
 // ---- Agency labels ----
 const AGENCY_LABELS = {
@@ -107,16 +92,8 @@ const DECADE_COLORS = {
   2000: '#ff9800', 2010: '#ff5722', 2020: '#f44336'
 };
 
-const CAUSE_COLORS = {
-  1: '#4fc3f7', 7: '#ef5350', 2: '#ffa726', 5: '#8d6e63',
-  4: '#ffca28', 11: '#ab47bc', 10: '#ec407a', 9: '#bdbdbd',
-  14: '#607d8b', 3: '#a5d6a7', 6: '#4db6ac', 8: '#ff8a65',
-  12: '#90caf9', 13: '#80deea', 15: '#ce93d8', 16: '#fff176',
-  17: '#69f0ae', 18: '#bcaaa4', 19: '#9e9e9e'
-};
-
 const SEASON_COLORS = {
-  'Winter': '#7986cb', 'Spring': '#81c784', 'Summer': '#ff8f00', 'Fall': '#e53935'
+  'Winter': '#42a5f5', 'Spring': '#81c784', 'Summer': '#ff8f00', 'Fall': '#e53935', 'Unknown': '#888'
 };
 
 function getDecadeKey(year) {
@@ -124,9 +101,19 @@ function getDecadeKey(year) {
 }
 
 // ---- Continuous gradient color stops ----
-const YEAR_COLOR_STOPS = Object.entries(DECADE_COLORS)
+const YEAR_PALETTE = Object.entries(DECADE_COLORS)
   .sort((a, b) => a[0] - b[0])
-  .map(([y, c]) => [parseInt(y), c]);
+  .map(([, c]) => c);
+
+let activeYearMin = 1870;
+let activeYearMax = 2026;
+
+function getYearColorStops() {
+  const minY = activeYearMin;
+  const maxY = Math.max(activeYearMax, minY + 1);
+  const n = YEAR_PALETTE.length - 1;
+  return YEAR_PALETTE.map((c, i) => [minY + ((maxY - minY) * i) / n, c]);
+}
 
 const SIZE_COLOR_STOPS = [
   [0, '#00b4d8'], [100, '#00f5d4'], [1000, '#4caf50'],
@@ -156,36 +143,118 @@ function interpolateColor(stops, value) {
 
 function getFeatureColor(props) {
   const year = props.y || 0;
-  const cause = props.c || 14;
   const acres = props.ac || 0;
   const SEASON_NAMES = { 1: 'Spring', 2: 'Summer', 3: 'Fall', 4: 'Winter' };
   const season = SEASON_NAMES[props.se] || 'Unknown';
 
-  if (colorMode === 'decade') return interpolateColor(YEAR_COLOR_STOPS, year);
-  if (colorMode === 'cause') return CAUSE_COLORS[cause] || '#888';
+  if (colorMode === 'decade') return interpolateColor(getYearColorStops(), year);
   if (colorMode === 'size') return interpolateColor(SIZE_COLOR_STOPS, acres);
   if (colorMode === 'season') return SEASON_COLORS[season] || '#888';
   return '#ff5c1a';
 }
 
+// ---- PMTiles Protocol (with transparent 90MB chunked file support for GitHub Pages) ----
+const pmtilesProtocol = new pmtiles.Protocol();
+maplibregl.addProtocol('pmtiles', pmtilesProtocol.tile);
+
+class ChunkedFetchSource {
+  constructor(key, meta, baseHref) {
+    this.key = key;
+    this.totalSize = meta.totalSize;
+    this.chunkSize = meta.chunkSize;
+    this.chunkUrls = meta.chunks.map(c => new URL(c, baseHref).href);
+  }
+  getKey() {
+    return this.key;
+  }
+  async getBytes(offset, length, signal) {
+    const end = Math.min(offset + length, this.totalSize);
+    const actualLen = Math.max(0, end - offset);
+    if (actualLen === 0) return { data: new ArrayBuffer(0) };
+
+    const startChunk = Math.floor(offset / this.chunkSize);
+    const endChunk = Math.floor((end - 1) / this.chunkSize);
+
+    if (startChunk === endChunk) {
+      const localStart = offset - startChunk * this.chunkSize;
+      const localEnd = localStart + actualLen - 1;
+      const resp = await fetch(this.chunkUrls[startChunk], {
+        headers: { Range: `bytes=${localStart}-${localEnd}` },
+        signal
+      });
+      if (!resp.ok && resp.status !== 206) throw new Error(`Chunk HTTP ${resp.status}`);
+      return { data: await resp.arrayBuffer() };
+    }
+
+    const out = new Uint8Array(actualLen);
+    let writePos = 0;
+    for (let ci = startChunk; ci <= endChunk; ci++) {
+      const chunkStartByte = ci * this.chunkSize;
+      const sliceStart = Math.max(offset, chunkStartByte);
+      const sliceEnd = Math.min(end, chunkStartByte + this.chunkSize);
+      const localStart = sliceStart - chunkStartByte;
+      const localEnd = sliceEnd - chunkStartByte - 1;
+      const resp = await fetch(this.chunkUrls[ci], {
+        headers: { Range: `bytes=${localStart}-${localEnd}` },
+        signal
+      });
+      if (!resp.ok && resp.status !== 206) throw new Error(`Chunk HTTP ${resp.status}`);
+      const part = new Uint8Array(await resp.arrayBuffer());
+      out.set(part, writePos);
+      writePos += part.length;
+    }
+    return { data: out.buffer };
+  }
+}
+
+const chunksReadyPromise = fetch('./pmtiles_chunks.json')
+  .then(r => (r.ok ? r.json() : {}))
+  .then(manifest => {
+    const baseHref = window.location.href;
+    for (const [filename, meta] of Object.entries(manifest)) {
+      const virtualUrl = new URL('./' + filename, baseHref).href;
+      pmtilesProtocol.add(new pmtiles.PMTiles(new ChunkedFetchSource(virtualUrl, meta, baseHref)));
+    }
+  })
+  .catch(err => console.warn('No chunked PMTiles manifest loaded:', err));
+
 // ---- MapLibre Setup ----
-const BASEMAPS = {
-  dark: 'https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
-  light: 'https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
-  satellite: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-  topo: 'https://a.tile.opentopomap.org/{z}/{x}/{y}.png'
+const BASEMAP_STYLES = {
+  dark: 'https://tiles.openfreemap.org/styles/dark',
+  light: 'https://tiles.openfreemap.org/styles/positron',
+  satellite: {
+    version: 8,
+    sources: {
+      'basemap-source': {
+        type: 'raster',
+        tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+        tileSize: 256,
+        attribution: '&copy; Esri, Earthstar Geographics'
+      }
+    },
+    layers: [{ id: 'basemap-layer', type: 'raster', source: 'basemap-source', paint: { 'raster-fade-duration': 0 } }]
+  },
+  topo: {
+    version: 8,
+    sources: {
+      'basemap-source': {
+        type: 'raster',
+        tiles: ['https://a.tile.opentopomap.org/{z}/{x}/{y}.png'],
+        tileSize: 256,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, SRTM | &copy; opentopomap.org'
+      }
+    },
+    layers: [{ id: 'basemap-layer', type: 'raster', source: 'basemap-source', paint: { 'raster-fade-duration': 0 } }]
+  }
 };
 
-const BASEMAP_ATTRS = {
-  dark: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-  light: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-  satellite: '&copy; Esri, Earthstar Geographics',
-  topo: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, SRTM | &copy; opentopomap.org'
-};
+function getBasemapStyle(id) {
+  return BASEMAP_STYLES[id] || BASEMAP_STYLES.dark;
+}
 
 const map = new maplibregl.Map({
   container: 'map',
-  style: { version: 8, sources: {}, layers: [] },
+  style: getBasemapStyle(currentBasemap),
   center: [-116.0, 44.0],
   zoom: 4.0,
   maxZoom: 16,
@@ -198,8 +267,8 @@ const map = new maplibregl.Map({
 function updateHash() {
   const center = map.getCenter();
   const zoom = map.getZoom().toFixed(2);
-  const { yearMin, yearMax, cause, size } = activeFilters;
-  const hash = `#${zoom}/${center.lat.toFixed(5)}/${center.lng.toFixed(5)}/${yearMin}/${yearMax}/${cause}/${Math.round(size)}`;
+  const { yearMin, yearMax, size } = activeFilters;
+  const hash = `#${zoom}/${center.lat.toFixed(5)}/${center.lng.toFixed(5)}/${yearMin}/${yearMax}/${Math.round(size)}`;
   history.replaceState(null, '', hash);
 }
 function loadHash() {
@@ -214,356 +283,90 @@ function loadHash() {
   }
   if (parts.length >= 7) {
     activeFilters.yearMin = parseInt(parts[3]) || 1870;
-    activeFilters.yearMax = parseInt(parts[4]) || 2025;
-    activeFilters.cause = parts[5] || 'all';
+    activeFilters.yearMax = parseInt(parts[4]) || 2026;
     activeFilters.size = parseFloat(parts[6]) || 0;
+  } else if (parts.length >= 6) {
+    activeFilters.yearMin = parseInt(parts[3]) || 1870;
+    activeFilters.yearMax = parseInt(parts[4]) || 2026;
+    activeFilters.size = parseFloat(parts[5]) || 0;
   }
 }
 loadHash();
 
-/// ---- Background Web Worker for Fetching and Parsing GeoJSON ----
-const workerCode = `
-  const cache = {};
-  const loading = {};
-
-  function intersects(featBbox, viewportBbox) {
-    if (!featBbox) return true;
-    return !(featBbox[2] < viewportBbox[0] || 
-             featBbox[0] > viewportBbox[2] || 
-             featBbox[3] < viewportBbox[1] || 
-             featBbox[1] > viewportBbox[3]);
-  }
-
-  self.onmessage = function(e) {
-    const data = e.data;
-    
-    if (data.type === 'FETCH') {
-      const { url, code } = data;
-      fetch(url)
-        .then(r => {
-          if (!r.ok) throw new Error("HTTP " + r.status);
-          return r.json();
-        })
-        .then(geojson => {
-          cache[code] = geojson.features || [];
-          self.postMessage({ type: 'FETCH_SUCCESS', code, geojson });
-        })
-        .catch(err => {
-          self.postMessage({ type: 'FETCH_ERROR', code, error: err.message });
-        });
-    }
-    
-    else if (data.type === 'QUERY_VIEWPORT') {
-      const { zoom, bounds, visibleStates, baseUrl } = data;
-      
-      const filteredMid = [];
-      const filteredHigh = [];
-      
-      const midStatesStatus = {};
-      const highStatesStatus = {};
-
-      visibleStates.forEach(code => {
-        // Handle Mid-Res (7.0 <= zoom < 10.0)
-        if (zoom >= 7.0 && zoom < 10.0) {
-          const cacheKey = 'midres_' + code;
-          if (cache[cacheKey]) {
-            midStatesStatus[code] = 'loaded';
-            const features = cache[cacheKey];
-            for (let i = 0; i < features.length; i++) {
-              const f = features[i];
-              if (intersects(f.bbox, bounds)) {
-                filteredMid.push(f);
-              }
-            }
-          } else if (!loading[cacheKey]) {
-            loading[cacheKey] = true;
-            midStatesStatus[code] = 'loading';
-            const url = baseUrl + 'states/fires_midres_' + code + '.geojson';
-            fetch(url)
-              .then(r => r.json())
-              .then(geojson => {
-                cache[cacheKey] = geojson.features || [];
-                loading[cacheKey] = false;
-                self.postMessage({ type: 'STATE_LOADED', resolution: 'midres', code });
-              })
-              .catch(err => {
-                loading[cacheKey] = false;
-                self.postMessage({ type: 'LOAD_ERROR', resolution: 'midres', code, error: err.message });
-              });
-          } else {
-            midStatesStatus[code] = 'loading';
-          }
-        }
-        
-        // Handle High-Res (zoom >= 10.0)
-        if (zoom >= 10.0) {
-          const cacheKey = 'highres_' + code;
-          if (cache[cacheKey]) {
-            highStatesStatus[code] = 'loaded';
-            const features = cache[cacheKey];
-            for (let i = 0; i < features.length; i++) {
-              const f = features[i];
-              if (intersects(f.bbox, bounds)) {
-                filteredHigh.push(f);
-              }
-            }
-          } else if (!loading[cacheKey]) {
-            loading[cacheKey] = true;
-            highStatesStatus[code] = 'loading';
-            const url = baseUrl + 'states/fires_highres_' + code + '.geojson';
-            fetch(url)
-              .then(r => r.json())
-              .then(geojson => {
-                cache[cacheKey] = geojson.features || [];
-                loading[cacheKey] = false;
-                self.postMessage({ type: 'STATE_LOADED', resolution: 'highres', code });
-              })
-              .catch(err => {
-                loading[cacheKey] = false;
-                self.postMessage({ type: 'LOAD_ERROR', resolution: 'highres', code, error: err.message });
-              });
-          } else {
-            highStatesStatus[code] = 'loading';
-          }
-        }
-      });
-
-      self.postMessage({
-        type: 'QUERY_RESULT',
-        midFeatures: filteredMid,
-        highFeatures: filteredHigh,
-        midStatesStatus,
-        highStatesStatus
-      });
-    }
-  };
-`;
-
-const blob = new Blob([workerCode], { type: 'application/javascript' });
-const geojsonWorker = new Worker(URL.createObjectURL(blob));
-const pendingCallbacks = {};
-
-geojsonWorker.onmessage = function(e) {
-  const data = e.data;
-  
-  if (data.type === 'FETCH_SUCCESS') {
-    const cb = pendingCallbacks[data.code];
-    if (cb) {
-      delete pendingCallbacks[data.code];
-      cb(null, data.geojson);
-    }
-  } else if (data.type === 'FETCH_ERROR') {
-    const cb = pendingCallbacks[data.code];
-    if (cb) {
-      delete pendingCallbacks[data.code];
-      cb(new Error(data.error));
-    }
-  } else if (data.type === 'STATE_LOADED') {
-    // Re-query viewport features now that the state dataset is parsed and cached in worker
-    updateViewportData();
-  } else if (data.type === 'LOAD_ERROR') {
-    console.error(`Failed to load ${data.resolution} for ${data.code}:`, data.error);
-    if (data.resolution === 'midres') {
-      loadedMidStates[data.code] = null;
-    } else {
-      loadedHighStates[data.code] = null;
-    }
-  } else if (data.type === 'QUERY_RESULT') {
-    loadedMidres = data.midFeatures;
-    loadedHighres = data.highFeatures;
-    
-    // Update loading statuses
-    for (const [code, status] of Object.entries(data.midStatesStatus)) {
-      loadedMidStates[code] = status;
-    }
-    for (const [code, status] of Object.entries(data.highStatesStatus)) {
-      loadedHighStates[code] = status;
-    }
-
-    const sourceMid = map.getSource('fires-midres-source');
-    if (sourceMid) {
-      sourceMid.setData({
-        type: 'FeatureCollection',
-        features: loadedMidres
-      });
-    }
-
-    const sourceHigh = map.getSource('fires-source');
-    if (sourceHigh) {
-      sourceHigh.setData({
-        type: 'FeatureCollection',
-        features: loadedHighres
-      });
-    }
-
-    const midLoadedList = Object.keys(loadedMidStates).filter(k => loadedMidStates[k] === 'loaded').join(', ');
-    const highLoadedList = Object.keys(loadedHighStates).filter(k => loadedHighStates[k] === 'loaded').join(', ');
-    const statusEl = document.getElementById('status');
-    if (statusEl) {
-      if (map.getZoom() >= 10.0) {
-        statusEl.textContent = `Loaded closeup detail for: ${highLoadedList || 'None'}`;
-      } else if (map.getZoom() >= 7.0) {
-        statusEl.textContent = `Loaded mid-res detail for: ${midLoadedList || 'None'}`;
-      }
-    }
-
-    applyFireLayers();
-  }
-};
-
-function fetchGeoJSONWithWorker(url, code, callback) {
-  pendingCallbacks[code] = callback;
-  const absoluteUrl = new URL(url, window.location.href).href;
-  geojsonWorker.postMessage({ type: 'FETCH', url: absoluteUrl, code });
-}
-
-function updateViewportData() {
-  if (!dataLoaded) return;
-
-  const zoom = map.getZoom();
-
-  // If zoomed out completely, clear both mid-res and high-res sources to free CPU and memory
-  if (zoom < 7.0) {
-    let changed = false;
-    if (loadedMidres.length > 0 || Object.keys(loadedMidStates).length > 0) {
-      loadedMidres = [];
-      loadedMidStates = {};
-      const source = map.getSource('fires-midres-source');
-      if (source) source.setData({ type: 'FeatureCollection', features: [] });
-      changed = true;
-    }
-    if (loadedHighres.length > 0 || Object.keys(loadedHighStates).length > 0) {
-      loadedHighres = [];
-      loadedHighStates = {};
-      const source = map.getSource('fires-source');
-      if (source) source.setData({ type: 'FeatureCollection', features: [] });
-      changed = true;
-    }
-    if (changed) {
-      applyFireLayers();
-    }
-    return;
-  }
-
-  let west, east, south, north;
-  try {
-    const canvas = map.getCanvas();
-    const w_width = canvas.clientWidth;
-    const w_height = canvas.clientHeight;
-    
-    const tl = map.unproject([0, 0]);
-    const tr = map.unproject([w_width, 0]);
-    const bl = map.unproject([0, w_height]);
-    const br = map.unproject([w_width, w_height]);
-
-    const coords = [tl, tr, bl, br].filter(c => c && !isNaN(c.lng) && !isNaN(c.lat));
-    
-    if (coords.length > 0) {
-      const lats = coords.map(c => c.lat);
-      const lngs = coords.map(c => c.lng);
-      west = Math.min(...lngs);
-      east = Math.max(...lngs);
-      south = Math.min(...lats);
-      north = Math.max(...lats);
-    } else {
-      const bounds = map.getBounds();
-      west = bounds.getWest();
-      east = bounds.getEast();
-      south = bounds.getSouth();
-      north = bounds.getNorth();
-    }
-  } catch (err) {
-    const bounds = map.getBounds();
-    west = bounds.getWest();
-    east = bounds.getEast();
-    south = bounds.getSouth();
-    north = bounds.getNorth();
-  }
-  
-  // Viewport padding (15%) to preload slightly ahead of active panning
-  const padLng = (east - west) * 0.15;
-  const padLat = (north - south) * 0.15;
-  const w = west - padLng;
-  const e = east + padLng;
-  const s = south - padLat;
-  const n = north + padLat;
-
-  // Identify visible states
-  const visibleStates = [];
-  for (const [code, stBounds] of Object.entries(STATE_BOUNDS)) {
-    const stMinLng = stBounds[0][0];
-    const stMinLat = stBounds[0][1];
-    const stMaxLng = stBounds[1][0];
-    const stMaxLat = stBounds[1][1];
-
-    if (stMaxLng >= w && stMinLng <= e && stMaxLat >= s && stMinLat <= n) {
-      visibleStates.push(code);
-    }
-  }
-
-  const baseUrl = new URL('./', window.location.href).href;
-
-  // Query background worker
-  geojsonWorker.postMessage({
-    type: 'QUERY_VIEWPORT',
-    zoom,
-    bounds: [w, s, e, n],
-    visibleStates,
-    baseUrl
-  });
-}
-
-// Throttle updates during active zooming and panning to query background worker 5 times a second
-let throttleTimeout = null;
-let lastThrottleTime = 0;
-
-function throttledUpdateViewportData() {
-  const now = Date.now();
-  const elapsed = now - lastThrottleTime;
-  
-  if (elapsed >= 200) { // 200ms throttle interval (5 times a second)
-    clearTimeout(throttleTimeout);
-    throttleTimeout = null;
-    lastThrottleTime = now;
-    updateViewportData();
-  } else if (!throttleTimeout) {
-    throttleTimeout = setTimeout(() => {
-      lastThrottleTime = Date.now();
-      throttleTimeout = null;
-      updateViewportData();
-    }, 200 - elapsed);
-  }
-}
-
-let lastZoom = map.getZoom();
-map.on('zoom', () => {
-  const zoom = map.getZoom();
-  // Trigger updates immediately when crossing the visibility thresholds (7.0 and 10.0)
-  const crossedMid = (zoom >= 7.0 && lastZoom < 7.0) || (zoom < 7.0 && lastZoom >= 7.0);
-  const crossedHigh = (zoom >= 10.0 && lastZoom < 10.0) || (zoom < 10.0 && lastZoom >= 10.0);
-  if (crossedMid || crossedHigh) {
-    updateViewportData();
-  } else {
-    throttledUpdateViewportData();
-  }
-  lastZoom = zoom;
-});
-
-map.on('move', throttledUpdateViewportData);
-
 map.on('moveend', () => {
   updateHash();
-  throttledUpdateViewportData();
 });
 
-// Re-apply highlight state whenever data is updated or loaded
-map.on('sourcedata', (e) => {
-  if (e.isSourceLoaded) {
-    if (popupActiveId !== null && (e.sourceId === 'fires-source' || e.sourceId === 'fires-midres-source' || e.sourceId === 'fires-lowres-source')) {
-      try {
-        map.setFeatureState({ source: e.sourceId, id: popupActiveId }, { popup: true });
-      } catch (err) {}
+// ---- Covered Countries (non-GWIS high-res datasets, highlighted green when zoomed out far) ----
+const COVERED_COUNTRIES = [
+  'United States of America', 'Canada', 'Australia',
+  'Albania', 'Algeria', 'Austria', 'Belarus', 'Belgium', 'Bosnia and Herzegovina',
+  'Bulgaria', 'Croatia', 'Cyprus', 'Czech Republic', 'Denmark', 'Estonia', 'Finland',
+  'France', 'Germany', 'Greece', 'Hungary', 'Ireland', 'Italy', 'Latvia', 'Lithuania',
+  'Luxembourg', 'Macedonia', 'Montenegro', 'Morocco', 'Netherlands', 'Northern Cyprus',
+  'Norway', 'Poland', 'Portugal', 'Republic of Serbia', 'Romania', 'Slovakia',
+  'Slovenia', 'Spain', 'Sweden', 'Switzerland', 'Tunisia', 'Turkey', 'Ukraine',
+  'United Kingdom'
+];
+
+// ---- Fire PMTiles Sources (with bounds & maxzoom so MapLibre only fetches relevant tiles) ----
+const FIRE_SOURCES = [
+  { id: 'fires-source', fillId: 'fires-fill', outlineId: 'fires-outline', file: './fires.pmtiles', bounds: [-179.5, 17.5, -65.0, 72.0], maxzoom: 12 },
+  { id: 'fires-canada-source', fillId: 'fires-canada-fill', outlineId: 'fires-canada-outline', file: './fires_canada.pmtiles', bounds: [-141.5, 41.5, -52.0, 72.0], maxzoom: 11 },
+  { id: 'fires-au-west-source', fillId: 'fires-au-west-fill', outlineId: 'fires-au-west-outline', file: './fires_australia_west.pmtiles', bounds: [112.0, -44.0, 138.5, -10.0], maxzoom: 11 },
+  { id: 'fires-au-east-source', fillId: 'fires-au-east-fill', outlineId: 'fires-au-east-outline', file: './fires_australia_east.pmtiles', bounds: [137.5, -44.0, 154.5, -10.0], maxzoom: 11 },
+  { id: 'fires-europe-source', fillId: 'fires-europe-fill', outlineId: 'fires-europe-outline', file: './fires_europe.pmtiles', bounds: [-25.0, 27.0, 46.0, 72.0], maxzoom: 11 },
+  { id: 'fires-gwis-0207-source', fillId: 'fires-gwis-0207-fill', outlineId: 'fires-gwis-0207-outline', file: './fires_gwis_2002_2007.pmtiles', maxzoom: 9 },
+  { id: 'fires-gwis-0813-source', fillId: 'fires-gwis-0813-fill', outlineId: 'fires-gwis-0813-outline', file: './fires_gwis_2008_2013.pmtiles', maxzoom: 9 },
+  { id: 'fires-gwis-1419-source', fillId: 'fires-gwis-1419-fill', outlineId: 'fires-gwis-1419-outline', file: './fires_gwis_2014_2019.pmtiles', maxzoom: 9 },
+  { id: 'fires-gwis-2025-source', fillId: 'fires-gwis-2025-fill', outlineId: 'fires-gwis-2025-outline', file: './fires_gwis_2020_2025.pmtiles', maxzoom: 9 }
+];
+
+// Stable region-based year ranges (prevents color jitter when panning within a region)
+function getRegionYearRange(lng, lat, zoom) {
+  if (zoom < 3.5) return [1870, 2026];
+  // Australia
+  if (lng >= 110 && lng <= 156 && lat >= -45 && lat <= -9) return [1900, 2024];
+  // Canada (north of ~49°N, excluding Alaska west of -141°)
+  if (lng >= -141 && lng <= -52 && lat >= 49.0 && lat <= 72) return [1972, 2024];
+  // United States (CONUS + Alaska + Hawaii)
+  if ((lng >= -126 && lng <= -66 && lat >= 24 && lat < 49.0) ||
+      (lng >= -179.5 && lng < -141 && lat >= 51 && lat <= 72) ||
+      (lng >= -161 && lng <= -154 && lat >= 18 && lat <= 23)) {
+    return [1870, 2025];
+  }
+  // Europe / Mediterranean & Rest of World (EFFIS + GWIS 2002-2026)
+  return [2002, 2026];
+}
+
+function updateViewportYearRange() {
+  if (colorMode !== 'decade') return;
+  const c = map.getCenter();
+  const [newMin, newMax] = getRegionYearRange(c.lng, c.lat, map.getZoom());
+
+  if (newMin !== activeYearMin || newMax !== activeYearMax) {
+    activeYearMin = newMin;
+    activeYearMax = newMax;
+    const colorExpr = buildColorExpression();
+    for (const src of FIRE_SOURCES) {
+      if (map.getLayer(src.fillId)) map.setPaintProperty(src.fillId, 'fill-color', colorExpr);
+      if (map.getLayer(src.outlineId)) map.setPaintProperty(src.outlineId, 'line-color', colorExpr);
     }
+    updateLegend();
+    if (currentPopup && currentPopup.isOpen() && clickFeatures.length > 0) {
+      renderFirePopup();
+    }
+  }
+}
+
+map.on('moveend', updateViewportYearRange);
+
+// Re-apply highlight state whenever vector tiles load
+map.on('sourcedata', (e) => {
+  if (e.isSourceLoaded && popupActiveId !== null && FIRE_SOURCES.some(s => s.id === e.sourceId)) {
+    try {
+      map.setFeatureState({ source: e.sourceId, sourceLayer: 'fires', id: popupActiveId }, { popup: true });
+    } catch (err) {}
   }
 });
 
@@ -573,25 +376,8 @@ window.addEventListener('resize', () => map.resize());
 
 // ---- Basemap setup ----
 function setupBasemap(id) {
-  const url = BASEMAPS[id];
-  const attr = BASEMAP_ATTRS[id];
-
-  if (map.getLayer('basemap-layer')) map.removeLayer('basemap-layer');
-  if (map.getSource('basemap-source')) map.removeSource('basemap-source');
-
-  map.addSource('basemap-source', {
-    type: 'raster',
-    tiles: [url],
-    tileSize: 256,
-    attribution: attr
-  });
-
-  map.addLayer({
-    id: 'basemap-layer', type: 'raster', source: 'basemap-source',
-    paint: { 'raster-fade-duration': 0 }
-  }, 'overlay-anchor');
-
   currentBasemap = id;
+  map.setStyle(getBasemapStyle(id));
 }
 
 // ---- Projection setup ----
@@ -665,9 +451,6 @@ function setupTerrain(mode, exaggeration = terrainExaggeration) {
 function matchesFilters(props) {
   const y = props.y || 0;
   if (y < activeFilters.yearMin || y > activeFilters.yearMax) return false;
-  if (activeFilters.cause !== 'all') {
-    if (String(props.c) !== activeFilters.cause) return false;
-  }
   if (activeFilters.size > 0) {
     if ((props.ac || 0) < activeFilters.size) return false;
   }
@@ -696,60 +479,30 @@ function updateStats() {
   filteredLargest = largestAc > 0 ? `${largestName} (${formatAcres(largestAc)})` : '—';
 
   const statusEl = document.getElementById('status');
-  if (statusEl) {
-    const isFiltered = activeFilters.yearMin > 1870 || activeFilters.yearMax < 2025
-      || activeFilters.cause !== 'all' || activeFilters.size > 0;
+  if (statusEl && dataLoaded) {
+    const isFiltered = activeFilters.yearMin > 1870 || activeFilters.yearMax < 2026
+      || activeFilters.size > 0;
     const label = isFiltered ? 'Filtered' : 'All fires';
-    const isLoading = Object.values(loadedStates).includes('loading');
-    const loadingStr = isLoading ? ' (loading detail...)' : '';
-    statusEl.textContent = `${label} · ${formatCount(filteredCount)} shown${loadingStr}`;
+    statusEl.textContent = `${label} · ${formatCount(filteredCount)} shown`;
   }
 }
 
 // ---- Build MapLibre filter expression ----
-function buildMapFilter(isLow = false, isMid = false) {
-  const filter = [
+function buildMapFilter() {
+  return [
     'all',
     ['>=', ['get', 'y'], activeFilters.yearMin],
     ['<=', ['get', 'y'], activeFilters.yearMax],
     ['>=', ['get', 'ac'], activeFilters.size]
   ];
-  if (activeFilters.cause !== 'all') {
-    filter.push(['==', ['to-string', ['get', 'c']], activeFilters.cause]);
-  }
-  
-  const zoom = map.getZoom();
-  if (isLow) {
-    if (zoom >= 7.0) {
-      const loadedMidCodes = Object.keys(loadedMidStates).filter(k => loadedMidStates[k] === 'loaded');
-      loadedMidCodes.forEach(code => {
-        filter.push(['!=', ['get', 'st'], code]);
-      });
-    }
-  } else if (isMid) {
-    if (zoom >= 10.0) {
-      const loadedHighCodes = Object.keys(loadedHighStates).filter(k => loadedHighStates[k] === 'loaded');
-      loadedHighCodes.forEach(code => {
-        filter.push(['!=', ['get', 'st'], code]);
-      });
-    }
-  }
-  return filter;
 }
 
 // ---- Build MapLibre fill-color expression ----
 function buildColorExpression() {
   let base;
   if (colorMode === 'decade') {
-    const flat = YEAR_COLOR_STOPS.flatMap(([y, c]) => [y, c]);
+    const flat = getYearColorStops().flatMap(([y, c]) => [y, c]);
     base = ['interpolate', ['linear'], ['get', 'y'], ...flat];
-  } else if (colorMode === 'cause') {
-    const expr = ['match', ['get', 'c']];
-    for (const [k, v] of Object.entries(CAUSE_COLORS)) {
-      expr.push(parseInt(k), v);
-    }
-    expr.push('#888');
-    base = expr;
   } else if (colorMode === 'size') {
     const flat = SIZE_COLOR_STOPS.flatMap(([s, c]) => [s, c]);
     base = ['interpolate', ['linear'], ['get', 'ac'], ...flat];
@@ -758,8 +511,8 @@ function buildColorExpression() {
       1, '#81c784', // Spring
       2, '#ff8f00', // Summer
       3, '#e53935', // Fall
-      4, '#7986cb', // Winter
-      '#7986cb'     // Default (Winter)
+      4, '#42a5f5', // Winter
+      '#888'        // Unknown
     ];
   } else {
     base = '#ff5c1a';
@@ -770,70 +523,32 @@ function buildColorExpression() {
 
 // ---- Apply layers ----
 function applyFireLayers() {
-  updateStats();
+  if (dataLoaded) updateStats();
   const colorExpr = buildColorExpression();
-  const filterExprLow = buildMapFilter(true, false);
-  const filterExprMid = buildMapFilter(false, true);
-  const filterExprHigh = buildMapFilter(false, false);
+  const filterExpr = buildMapFilter();
+  const opacityExpr = ['case',
+    ['any', ['boolean', ['feature-state', 'hover'], false], ['boolean', ['feature-state', 'popup'], false]],
+    Math.min(opacityVal + 0.35, 1.0),
+    opacityVal * 0.75
+  ];
 
-  // Apply to low-res layers if present
-  if (map.getSource('fires-lowres-source')) {
-    if (map.getLayer('fires-fill-lowres')) {
-      map.setFilter('fires-fill-lowres', filterExprLow);
-      map.setPaintProperty('fires-fill-lowres', 'fill-color', colorExpr);
-      map.setPaintProperty('fires-fill-lowres', 'fill-opacity', ['case',
-        ['any', ['boolean', ['feature-state', 'hover'], false], ['boolean', ['feature-state', 'popup'], false]],
-        Math.min(opacityVal + 0.35, 1.0),
-        opacityVal * 0.75
-      ]);
+  for (const src of FIRE_SOURCES) {
+    if (map.getSource(src.id)) {
+      if (map.getLayer(src.fillId)) {
+        map.setFilter(src.fillId, filterExpr);
+        map.setPaintProperty(src.fillId, 'fill-color', colorExpr);
+        map.setPaintProperty(src.fillId, 'fill-opacity', opacityExpr);
+      }
+      if (map.getLayer(src.outlineId)) {
+        map.setFilter(src.outlineId, filterExpr);
+        map.setPaintProperty(src.outlineId, 'line-color', colorExpr);
+      }
+      if (popupActiveId !== null) {
+        try {
+          map.setFeatureState({ source: src.id, sourceLayer: 'fires', id: popupActiveId }, { popup: true });
+        } catch (err) {}
+      }
     }
-    if (map.getLayer('fires-outline-lowres')) {
-      map.setFilter('fires-outline-lowres', filterExprLow);
-      map.setPaintProperty('fires-outline-lowres', 'line-color', colorExpr);
-    }
-  }
-
-  // Apply to mid-res layers if present
-  if (map.getSource('fires-midres-source')) {
-    if (map.getLayer('fires-fill-midres')) {
-      map.setFilter('fires-fill-midres', filterExprMid);
-      map.setPaintProperty('fires-fill-midres', 'fill-color', colorExpr);
-      map.setPaintProperty('fires-fill-midres', 'fill-opacity', ['case',
-        ['any', ['boolean', ['feature-state', 'hover'], false], ['boolean', ['feature-state', 'popup'], false]],
-        Math.min(opacityVal + 0.35, 1.0),
-        opacityVal * 0.75
-      ]);
-    }
-    if (map.getLayer('fires-outline-midres')) {
-      map.setFilter('fires-outline-midres', filterExprMid);
-      map.setPaintProperty('fires-outline-midres', 'line-color', colorExpr);
-    }
-  }
-
-  // Apply to high-res layers if present
-  if (map.getSource('fires-source')) {
-    if (map.getLayer('fires-fill')) {
-      map.setFilter('fires-fill', filterExprHigh);
-      map.setPaintProperty('fires-fill', 'fill-color', colorExpr);
-      map.setPaintProperty('fires-fill', 'fill-opacity', ['case',
-        ['any', ['boolean', ['feature-state', 'hover'], false], ['boolean', ['feature-state', 'popup'], false]],
-        Math.min(opacityVal + 0.35, 1.0),
-        opacityVal * 0.75
-      ]);
-    }
-    if (map.getLayer('fires-outline')) {
-      map.setFilter('fires-outline', filterExprHigh);
-      map.setPaintProperty('fires-outline', 'line-color', colorExpr);
-    }
-  }
-
-  // Restore selected fire highlight immediately after updating filters/sources
-  if (popupActiveId !== null) {
-    try {
-      map.setFeatureState({ source: 'fires-lowres-source', id: popupActiveId }, { popup: true });
-      map.setFeatureState({ source: 'fires-midres-source', id: popupActiveId }, { popup: true });
-      map.setFeatureState({ source: 'fires-source', id: popupActiveId }, { popup: true });
-    } catch (err) {}
   }
 
   if (map.getLayer('hillshade-layer') && map.getLayoutProperty('hillshade-layer', 'visibility') !== 'none') {
@@ -865,12 +580,14 @@ function setupFireLayerEvents(layerId, sourceId) {
 
       if (hoveredId !== null && (hoveredId !== topFeature.id || hoveredSource !== sourceId)) {
         try {
-          map.setFeatureState({ source: hoveredSource, id: hoveredId }, { hover: false });
+          map.setFeatureState({ source: hoveredSource, sourceLayer: 'fires', id: hoveredId }, { hover: false });
         } catch (err) {}
       }
-      hoveredId = topFeature.id;
-      hoveredSource = sourceId;
-      map.setFeatureState({ source: hoveredSource, id: hoveredId }, { hover: true });
+      if (topFeature.id !== undefined) {
+        hoveredId = topFeature.id;
+        hoveredSource = sourceId;
+        map.setFeatureState({ source: hoveredSource, sourceLayer: 'fires', id: hoveredId }, { hover: true });
+      }
     }
   });
 
@@ -878,7 +595,7 @@ function setupFireLayerEvents(layerId, sourceId) {
     if (!map.isMoving()) map.getCanvas().style.cursor = 'grab';
     if (hoveredId !== null && hoveredSource !== null) {
       try {
-        map.setFeatureState({ source: hoveredSource, id: hoveredId }, { hover: false });
+        map.setFeatureState({ source: hoveredSource, sourceLayer: 'fires', id: hoveredId }, { hover: false });
       } catch (err) {}
     }
     hoveredId = null;
@@ -920,23 +637,24 @@ function buildFirePopupHTML() {
   const year = props.y || '?';
   const agency = AGENCY_LABELS[props.ag] || props.ag || 'Unknown';
   const acres = props.ac ? formatAcres(props.ac) : '—';
-  const cause = CAUSE_LABELS[props.c] || 'Unknown';
   const SEASON_NAMES = { 1: 'Spring', 2: 'Summer', 3: 'Fall', 4: 'Winter' };
   const season = SEASON_NAMES[props.se] || 'Unknown';
   const dur = calcDuration(props.ad, props.cd);
 
-  const decadeColor = interpolateColor(YEAR_COLOR_STOPS, year);
-  const causeColor = CAUSE_COLORS[props.c] || '#aaa';
+  const decadeColor = interpolateColor(getYearColorStops(), year);
   const seasonColor = SEASON_COLORS[season] || '#aaa';
   const featureColor = getFeatureColor(props);
   const sizeColor = interpolateColor(SIZE_COLOR_STOPS, props.ac || 0);
 
-  const lat = currentPopupLngLat ? currentPopupLngLat.lat.toFixed(3) : '0.000';
-  const lng = currentPopupLngLat ? currentPopupLngLat.lng : 0;
-  const lngDisp = Math.abs(lng).toFixed(3);
-  const googleMapsUrl = `https://www.google.com/maps?q=${lat},${lng.toFixed(6)}`;
+  const latVal = currentPopupLngLat ? currentPopupLngLat.lat : 0;
+  const lngVal = currentPopupLngLat ? currentPopupLngLat.lng : 0;
+  const latDisp = Math.abs(latVal).toFixed(3);
+  const lngDisp = Math.abs(lngVal).toFixed(3);
+  const latHem = latVal >= 0 ? 'N' : 'S';
+  const lngHem = lngVal < 0 ? 'W' : 'E';
+  const googleMapsUrl = `https://www.google.com/maps?q=${latVal.toFixed(6)},${lngVal.toFixed(6)}`;
 
-  const locHtml = `<a href="${googleMapsUrl}" target="_blank" style="color:inherit; text-decoration:underline; text-underline-offset:2px;">${lat}°N, ${lngDisp}°W</a>${currentCounty ? ', ' + currentCounty : ''}`;
+  const locHtml = `<a href="${googleMapsUrl}" target="_blank" style="color:inherit; text-decoration:underline; text-underline-offset:2px;">${latDisp}°${latHem}, ${lngDisp}°${lngHem}</a>${currentCounty ? ', ' + currentCounty : ''}`;
 
   let dateRange = '—';
   if (props.ad) {
@@ -971,8 +689,6 @@ function buildFirePopupHTML() {
         <span class="popup-dot">·</span>
         <span class="popup-mode-link" style="color:${seasonColor};" onclick="window.setColorMode('season')">${season}</span>
         <span class="popup-dot">·</span>
-        <span class="popup-mode-link" style="color:${causeColor};" onclick="window.setColorMode('cause')">${cause}</span>
-        <span class="popup-dot">·</span>
         <span>${escHtml(agency)}</span>
       </div>
       <hr style="border:0; border-top:1px solid var(--border); margin:6px 0 8px 0;">
@@ -990,24 +706,106 @@ function buildFirePopupHTML() {
     </div>`;
 }
 
+function setPopupHighlight(id, active) {
+  if (id === null || id === undefined) return;
+  for (const src of FIRE_SOURCES) {
+    if (map.getSource(src.id)) {
+      try {
+        map.setFeatureState({ source: src.id, sourceLayer: 'fires', id }, { popup: active });
+      } catch (err) {}
+    }
+  }
+}
+
+function setupMobilePullDown(popup, popupEl) {
+  if (!popupEl) return;
+  let startY = 0;
+  let currentY = 0;
+  let isDragging = false;
+
+  const onTouchStart = (e) => {
+    if (e.touches.length !== 1) return;
+    startY = e.touches[0].clientY;
+    currentY = startY;
+    isDragging = false;
+    popupEl.style.transition = 'none';
+  };
+
+  const onTouchMove = (e) => {
+    if (e.touches.length !== 1) return;
+    currentY = e.touches[0].clientY;
+    const deltaY = currentY - startY;
+
+    if (deltaY > 0) {
+      const content = popupEl.querySelector('.maplibregl-popup-content');
+      const scrollTop = content ? content.scrollTop : 0;
+      if (scrollTop <= 0) {
+        isDragging = true;
+        if (e.cancelable) e.preventDefault();
+        popupEl.style.setProperty('--sheet-y', `${deltaY}px`);
+      }
+    } else if (isDragging) {
+      popupEl.style.setProperty('--sheet-y', '0px');
+    }
+  };
+
+  const onTouchEnd = () => {
+    if (!isDragging) return;
+    isDragging = false;
+    const deltaY = currentY - startY;
+    popupEl.style.transition = 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease';
+
+    if (deltaY > 60) {
+      popupEl.style.setProperty('--sheet-y', '100%');
+      popupEl.style.opacity = '0';
+      clearAllFireHighlights();
+      setTimeout(() => {
+        popup.remove();
+      }, 200);
+    } else {
+      popupEl.style.setProperty('--sheet-y', '0px');
+    }
+  };
+
+  const onTouchCancel = () => {
+    if (isDragging) {
+      isDragging = false;
+      popupEl.style.transition = 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)';
+      popupEl.style.setProperty('--sheet-y', '0px');
+    }
+  };
+
+  popupEl.addEventListener('touchstart', onTouchStart, { passive: true });
+  popupEl.addEventListener('touchmove', onTouchMove, { passive: false });
+  popupEl.addEventListener('touchend', onTouchEnd, { passive: true });
+  popupEl.addEventListener('touchcancel', onTouchCancel, { passive: true });
+}
+
+function clearAllFireHighlights() {
+  if (popupActiveId !== null) {
+    setPopupHighlight(popupActiveId, false);
+    popupActiveId = null;
+    popupActiveSource = null;
+  }
+  if (hoveredId !== null && hoveredSource !== null) {
+    try {
+      map.setFeatureState({ source: hoveredSource, sourceLayer: 'fires', id: hoveredId }, { hover: false });
+    } catch (err) {}
+    hoveredId = null;
+    hoveredSource = null;
+  }
+}
+
 function renderFirePopup() {
   const html = buildFirePopupHTML();
 
   const feat = clickFeatures[clickIndex];
   if (feat && feat.id !== undefined) {
     if (popupActiveId !== null && popupActiveId !== feat.id) {
-      try {
-        map.setFeatureState({ source: 'fires-lowres-source', id: popupActiveId }, { popup: false });
-        map.setFeatureState({ source: 'fires-midres-source', id: popupActiveId }, { popup: false });
-        map.setFeatureState({ source: 'fires-source', id: popupActiveId }, { popup: false });
-      } catch (err) {}
+      setPopupHighlight(popupActiveId, false);
     }
     popupActiveId = feat.id;
-    try {
-      map.setFeatureState({ source: 'fires-lowres-source', id: popupActiveId }, { popup: true });
-      map.setFeatureState({ source: 'fires-midres-source', id: popupActiveId }, { popup: true });
-      map.setFeatureState({ source: 'fires-source', id: popupActiveId }, { popup: true });
-    } catch (err) {}
+    setPopupHighlight(popupActiveId, true);
   }
 
   if (currentPopup && currentPopup.isOpen()) {
@@ -1024,18 +822,13 @@ function renderFirePopup() {
       .setHTML(html);
 
     currentPopup.on('close', () => {
-      if (popupActiveId !== null) {
-        try {
-          map.setFeatureState({ source: 'fires-lowres-source', id: popupActiveId }, { popup: false });
-          map.setFeatureState({ source: 'fires-midres-source', id: popupActiveId }, { popup: false });
-          map.setFeatureState({ source: 'fires-source', id: popupActiveId }, { popup: false });
-        } catch (err) {}
-        popupActiveId = null;
-        popupActiveSource = null;
-      }
+      clearAllFireHighlights();
     });
 
     currentPopup.addTo(map);
+    if (window.innerWidth <= 600) {
+      setupMobilePullDown(currentPopup, currentPopup.getElement());
+    }
   }
 }
 
@@ -1067,23 +860,107 @@ window.firePopupNav = function (dir) {
   renderFirePopup();
 };
 
-// Double-right-click to reset pitch/bearing
+// Compass needle & double-right-click to reset pitch/bearing
+function resetCompass() {
+  if (map) {
+    map.easeTo({ pitch: 0, bearing: 0, duration: 800 });
+  }
+}
+window.resetCompass = resetCompass;
+
+const compassNeedleEl = document.getElementById('compass-needle-svg');
+let lastCompassBearing = null;
+function updateCompassRotation() {
+  if (!compassNeedleEl || !map) return;
+  const bearing = map.getBearing();
+  if (bearing === lastCompassBearing) return;
+  lastCompassBearing = bearing;
+  compassNeedleEl.style.transform = `rotate(${-bearing}deg)`;
+}
+map.on('rotate', updateCompassRotation);
+map.on('move', updateCompassRotation);
+
 let lastRightClick = 0;
 map.getCanvas().addEventListener('contextmenu', (e) => {
   const now = Date.now();
   if (now - lastRightClick < 500) {
     e.preventDefault();
-    map.easeTo({ pitch: 0, bearing: 0, duration: 800 });
+    resetCompass();
   }
   lastRightClick = now;
 });
 
-// Close popup when clicking on empty map area
-map.on('click', (e) => {
-  const features = map.queryRenderedFeatures(e.point, { layers: ['fires-fill', 'fires-fill-midres', 'fires-fill-lowres'] });
-  if (features.length === 0 && currentPopup && currentPopup.isOpen()) {
-    currentPopup.remove();
+function buildLocationPopupHTML(title, lng, lat) {
+  const latStr = lat.toFixed(3);
+  const lngDisp = Math.abs(lng).toFixed(3);
+  const lngHem = lng < 0 ? 'W' : 'E';
+  const latHem = lat >= 0 ? 'N' : 'S';
+  const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+  return `
+    <div class="popup-inner" style="border-left: 3px solid var(--text-dim);">
+      <div class="popup-title" style="margin-bottom:4px;">${escHtml(title)}</div>
+      <div style="font-size:10px; color:var(--text-dim); font-weight:500;">
+        <a href="${googleMapsUrl}" target="_blank" style="color:inherit; text-decoration:underline; text-underline-offset:2px;">${Math.abs(lat).toFixed(3)}°${latHem}, ${lngDisp}°${lngHem}</a>
+      </div>
+    </div>`;
+}
+
+function showLocationPopup(lng, lat, title) {
+  if (popupActiveId !== null) {
+    setPopupHighlight(popupActiveId, false);
+    popupActiveId = null;
+    popupActiveSource = null;
   }
+  clickFeatures = [];
+  currentPopupLngLat = new maplibregl.LngLat(lng, lat);
+  const html = buildLocationPopupHTML(title, lng, lat);
+  if (currentPopup && currentPopup.isOpen()) {
+    currentPopup.setLngLat(currentPopupLngLat).setHTML(html);
+  } else {
+    if (currentPopup) currentPopup.remove();
+    currentPopup = new maplibregl.Popup({
+      maxWidth: '420px',
+      closeButton: true,
+      anchor: 'bottom',
+      closeOnClick: false
+    })
+      .setLngLat(currentPopupLngLat)
+      .setHTML(html)
+      .addTo(map);
+    if (window.innerWidth <= 600) {
+      setupMobilePullDown(currentPopup, currentPopup.getElement());
+    }
+  }
+}
+
+// Show location popup when clicking on empty map area (no fire)
+map.on('click', (e) => {
+  const activeFillLayers = FIRE_SOURCES.map(s => s.fillId).filter(id => map.getLayer(id));
+  const features = activeFillLayers.length > 0
+    ? map.queryRenderedFeatures(e.point, { layers: activeFillLayers })
+    : [];
+  if (features.length > 0) return;
+
+  const { lng, lat } = e.lngLat;
+  showLocationPopup(lng, lat, 'Loading location…');
+
+  fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=12`)
+    .then(r => r.json())
+    .then(data => {
+      if (!currentPopup || !currentPopup.isOpen() || clickFeatures.length > 0) return;
+      const addr = data && data.address ? data.address : {};
+      const parts = [
+        addr.city || addr.town || addr.village || addr.hamlet || addr.suburb || addr.county || addr.natural || addr.tourism,
+        addr.state || addr.country
+      ].filter(Boolean);
+      const label = parts.length > 0 ? parts.join(', ') : (data && data.display_name ? data.display_name.split(',').slice(0, 2).join(',') : 'Selected Location');
+      currentPopup.setHTML(buildLocationPopupHTML(label, lng, lat));
+    })
+    .catch(() => {
+      if (currentPopup && currentPopup.isOpen() && clickFeatures.length === 0) {
+        currentPopup.setHTML(buildLocationPopupHTML('Selected Location', lng, lat));
+      }
+    });
 });
 
 // ---- Utility functions ----
@@ -1171,20 +1048,15 @@ function updateLegend() {
 
   if (colorMode === 'decade') {
     titleEl.textContent = 'Year';
-    const gradColors = YEAR_COLOR_STOPS.map(([, c]) => c).join(', ');
-    const minY = YEAR_COLOR_STOPS[0][0];
-    const maxY = YEAR_COLOR_STOPS[YEAR_COLOR_STOPS.length - 1][0];
+    const stops = getYearColorStops();
+    const gradColors = stops.map(([, c]) => c).join(', ');
+    const minY = Math.round(stops[0][0]);
+    const maxY = Math.round(stops[stops.length - 1][0]);
     itemsEl.innerHTML = `
       <div style="width:100%; height:10px; border-radius:3px; background:linear-gradient(to right, ${gradColors}); margin-bottom:4px;"></div>
       <div style="display:flex; justify-content:space-between; font-size:9px; color:var(--text-dim);">
         <span>${minY}</span><span>${maxY}</span>
       </div>`;
-  } else if (colorMode === 'cause') {
-    titleEl.textContent = 'Cause';
-    const topCauses = [[1, 'Lightning'], [7, 'Arson'], [2, 'Equipment'], [5, 'Debris'], [4, 'Campfire'], [11, 'Power Line'], [14, 'Unknown']];
-    for (const [id, label] of topCauses) {
-      itemsEl.innerHTML += `<div class="legend-row"><span class="legend-swatch" style="background:${CAUSE_COLORS[id]}"></span>${label}</div>`;
-    }
   } else if (colorMode === 'size') {
     titleEl.textContent = 'Size';
     const gradColors = SIZE_COLOR_STOPS.map(([, c]) => c).join(', ');
@@ -1237,13 +1109,22 @@ function updateBorders() {
     });
   }
 
+  if (!map.getSource('county-borders-source')) {
+    map.addSource('county-borders-source', {
+      type: 'geojson',
+      data: './borders_county.json'
+    });
+  }
+
   const borderColor = '#000000';
   const borderOpacity = 1.0;
   const stateBorderColor = '#000000';
   const stateBorderOpacity = 0.5;
+  const countyBorderColor = '#000000';
+  const countyBorderOpacity = 0.3;
 
   // Handle National Borders
-  if (mode === 'national' || mode === 'state') {
+  if (mode === 'national' || mode === 'state' || mode === 'county') {
     if (!map.getLayer('borders-layer')) {
       map.addLayer({
         id: 'borders-layer',
@@ -1266,7 +1147,7 @@ function updateBorders() {
   }
 
   // Handle State Borders
-  if (mode === 'state') {
+  if (mode === 'state' || mode === 'county') {
     if (!map.getLayer('state-borders-layer')) {
       map.addLayer({
         id: 'state-borders-layer',
@@ -1291,53 +1172,119 @@ function updateBorders() {
   } else {
     if (map.getLayer('state-borders-layer')) map.setLayoutProperty('state-borders-layer', 'visibility', 'none');
   }
+
+  // Handle County Borders
+  if (mode === 'county') {
+    if (!map.getLayer('county-borders-layer')) {
+      map.addLayer({
+        id: 'county-borders-layer',
+        type: 'line',
+        source: 'county-borders-source',
+        paint: {
+          'line-color': countyBorderColor,
+          'line-width': 0.5,
+          'line-opacity': countyBorderOpacity
+        }
+      });
+    } else {
+      map.setLayoutProperty('county-borders-layer', 'visibility', 'visible');
+      map.setPaintProperty('county-borders-layer', 'line-color', countyBorderColor);
+      map.setPaintProperty('county-borders-layer', 'line-opacity', countyBorderOpacity);
+    }
+    if (map.getLayer('state-borders-layer')) {
+      map.moveLayer('county-borders-layer', 'state-borders-layer');
+    } else if (map.getLayer('borders-layer')) {
+      map.moveLayer('county-borders-layer', 'borders-layer');
+    } else {
+      map.moveLayer('county-borders-layer');
+    }
+  } else {
+    if (map.getLayer('county-borders-layer')) map.setLayoutProperty('county-borders-layer', 'visibility', 'none');
+  }
 }
 
-function loadInitialData() {
-  const statusEl = document.getElementById('status');
-  if (statusEl) statusEl.textContent = 'Loading low-res overview…';
+let fireEventsBound = false;
 
-  dataLoaded = false;
-  loadedMidStates = {};
-  loadedHighStates = {};
-  loadedMidres = [];
-  loadedHighres = [];
-  allFeatures = [];
+async function addFireLayers() {
+  await chunksReadyPromise;
+  if (!map.getStyle()) return;
 
-  // 1. Fetch low-res overview using Worker
-  fetchGeoJSONWithWorker('./fires_lowres.geojson', 'lowres', (err, geojson) => {
-    if (err) {
-      console.error('Error loading data:', err);
-      if (statusEl && !dataLoaded) {
-        statusEl.textContent = 'Error loading fires';
+  // Insert fires below the first symbol (label) layer so place/road labels remain readable
+  let firstSymbolId = undefined;
+  const styleLayers = map.getStyle().layers || [];
+  for (const layer of styleLayers) {
+    if (layer.type === 'symbol') {
+      firstSymbolId = layer.id;
+      break;
+    }
+  }
+
+  // Highlight countries with fire data in green when zoomed out very far
+  if (!map.getSource('covered-countries-source')) {
+    map.addSource('covered-countries-source', {
+      type: 'geojson',
+      data: './countries.geojson'
+    });
+  }
+  const countryFilter = ['in', ['get', 'name'], ['literal', COVERED_COUNTRIES]];
+  if (!map.getLayer('covered-countries-fill')) {
+    map.addLayer({
+      id: 'covered-countries-fill',
+      type: 'fill',
+      source: 'covered-countries-source',
+      filter: countryFilter,
+      paint: {
+        'fill-color': '#2ecc71',
+        'fill-opacity': ['interpolate', ['linear'], ['zoom'],
+          2.0, 0.35,
+          3.2, 0.18,
+          4.0, 0.0
+        ]
       }
-      return;
+    }, firstSymbolId);
+  }
+  if (!map.getLayer('covered-countries-outline')) {
+    map.addLayer({
+      id: 'covered-countries-outline',
+      type: 'line',
+      source: 'covered-countries-source',
+      filter: countryFilter,
+      paint: {
+        'line-color': '#2ecc71',
+        'line-width': 1.2,
+        'line-opacity': ['interpolate', ['linear'], ['zoom'],
+          2.0, 0.8,
+          3.5, 0.3,
+          4.0, 0.0
+        ]
+      }
+    }, firstSymbolId);
+  }
+
+  const colorExpr = buildColorExpression();
+  const filterExpr = buildMapFilter();
+
+  for (const src of FIRE_SOURCES) {
+    const pmtilesUrl = new URL(src.file, window.location.href).href;
+
+    if (!map.getSource(src.id)) {
+      const srcDef = {
+        type: 'vector',
+        url: `pmtiles://${pmtilesUrl}`,
+        minzoom: 2,
+        maxzoom: src.maxzoom || 12
+      };
+      if (src.bounds) srcDef.bounds = src.bounds;
+      map.addSource(src.id, srcDef);
     }
 
-    const features = geojson.features || [];
-    
-    // Store low-res features
-    allFeatures = features;
-    dataLoaded = true;
-
-    // Add low-res source and layers
-    if (!map.getSource('fires-lowres-source')) {
-      map.addSource('fires-lowres-source', {
-        type: 'geojson',
-        data: geojson,
-        generateId: false,
-        tolerance: 0
-      });
-
-      const colorExpr = buildColorExpression();
-      const filterExprLow = buildMapFilter(true, false);
-
+    if (!map.getLayer(src.fillId)) {
       map.addLayer({
-        id: 'fires-fill-lowres',
+        id: src.fillId,
         type: 'fill',
-        source: 'fires-lowres-source',
-        maxzoom: 7.0,
-        filter: filterExprLow,
+        source: src.id,
+        'source-layer': 'fires',
+        filter: filterExpr,
         paint: {
           'fill-color': colorExpr,
           'fill-opacity': ['case',
@@ -1347,142 +1294,83 @@ function loadInitialData() {
           ],
           'fill-antialias': true
         }
-      });
+      }, firstSymbolId);
+    }
 
+    if (!map.getLayer(src.outlineId)) {
       map.addLayer({
-        id: 'fires-outline-lowres',
+        id: src.outlineId,
         type: 'line',
-        source: 'fires-lowres-source',
-        maxzoom: 7.0,
-        filter: filterExprLow,
+        source: src.id,
+        'source-layer': 'fires',
+        filter: filterExpr,
         paint: {
           'line-color': colorExpr,
           'line-width': ['interpolate', ['linear'], ['zoom'],
             3, 0.3,
-            6, 0.6
+            7, 0.5,
+            10, 0.8,
+            14, 1.3
           ],
           'line-opacity': 1.0
         }
-      });
-
-      setupFireLayerEvents('fires-fill-lowres', 'fires-lowres-source');
+      }, firstSymbolId);
     }
 
-    // Add empty mid-res source and layers
-    if (!map.getSource('fires-midres-source')) {
-      map.addSource('fires-midres-source', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-        generateId: false,
-        tolerance: 0
-      });
-
-      const colorExpr = buildColorExpression();
-      const filterExprMid = buildMapFilter(false, true);
-
-      map.addLayer({
-        id: 'fires-fill-midres',
-        type: 'fill',
-        source: 'fires-midres-source',
-        minzoom: 7.0,
-        maxzoom: 10.0,
-        filter: filterExprMid,
-        paint: {
-          'fill-color': colorExpr,
-          'fill-opacity': ['case',
-            ['any', ['boolean', ['feature-state', 'hover'], false], ['boolean', ['feature-state', 'popup'], false]],
-            Math.min(opacityVal + 0.35, 1.0),
-            opacityVal * 0.75
-          ],
-          'fill-antialias': true
-        }
-      });
-
-      map.addLayer({
-        id: 'fires-outline-midres',
-        type: 'line',
-        source: 'fires-midres-source',
-        minzoom: 7.0,
-        maxzoom: 10.0,
-        filter: filterExprMid,
-        paint: {
-          'line-color': colorExpr,
-          'line-width': ['interpolate', ['linear'], ['zoom'],
-            7.0, 0.4,
-            10.0, 0.8
-          ],
-          'line-opacity': 1.0
-        }
-      });
-
-      setupFireLayerEvents('fires-fill-midres', 'fires-midres-source');
+    if (!fireEventsBound) {
+      setupFireLayerEvents(src.fillId, src.id);
     }
+  }
 
-    // Add empty high-res source and layers
-    if (!map.getSource('fires-source')) {
-      map.addSource('fires-source', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-        generateId: false,
-        tolerance: 0
-      });
-
-      const colorExpr = buildColorExpression();
-      const filterExprHigh = buildMapFilter(false, false);
-
-      map.addLayer({
-        id: 'fires-fill',
-        type: 'fill',
-        source: 'fires-source',
-        minzoom: 10.0,
-        filter: filterExprHigh,
-        paint: {
-          'fill-color': colorExpr,
-          'fill-opacity': ['case',
-            ['any', ['boolean', ['feature-state', 'hover'], false], ['boolean', ['feature-state', 'popup'], false]],
-            Math.min(opacityVal + 0.35, 1.0),
-            opacityVal * 0.75
-          ],
-          'fill-antialias': true
-        }
-      });
-
-      map.addLayer({
-        id: 'fires-outline',
-        type: 'line',
-        source: 'fires-source',
-        minzoom: 10.0,
-        filter: filterExprHigh,
-        paint: {
-          'line-color': colorExpr,
-          'line-width': ['interpolate', ['linear'], ['zoom'],
-            10.0, 0.6,
-            12, 1.0,
-            15, 1.4
-          ],
-          'line-opacity': 1.0
-        }
-      });
-
-      setupFireLayerEvents('fires-fill', 'fires-source');
-    }
-
-    applyFireLayers();
-    updateViewportData();
-  });
+  fireEventsBound = true;
+  applyFireLayers();
 }
 
-// ---- Main map load ----
-map.on('load', () => {
-  map.addLayer({ id: 'overlay-anchor', type: 'background', paint: { 'background-opacity': 0 } });
+function loadFireIndex() {
+  fetch('./fires_index.json')
+    .then(r => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    })
+    .then(data => {
+      const rows = data.rows || [];
+      allFeatures = rows.map(r => ({
+        id: r[0],
+        bbox: [r[9], r[10], r[11], r[12]],
+        properties: {
+          y: r[1],
+          n: r[2],
+          ag: r[3],
+          ac: r[4],
+          c: r[5],
+          ad: r[6],
+          cd: '',
+          se: r[7],
+          st: r[8]
+        }
+      }));
+      dataLoaded = true;
+      updateStats();
+    })
+    .catch(err => {
+      console.error('Error loading fire index:', err);
+      const statusEl = document.getElementById('status');
+      if (statusEl && !dataLoaded) statusEl.textContent = 'Ready';
+    });
+}
 
-  setupBasemap(currentBasemap);
+// ---- Re-add custom layers whenever style loads (initial load + basemap switch) ----
+map.on('style.load', () => {
   setupProjection(currentProjection);
+  addFireLayers();
+  updateBorders();
+  setupTerrain(terrainMode, terrainExaggeration);
+});
 
-  // Sync UI with loaded settings
+// ---- Initial UI sync & background metadata index load ----
+map.on('load', () => {
   document.getElementById('year-min').value = activeFilters.yearMin;
   document.getElementById('year-max').value = activeFilters.yearMax;
-  document.getElementById('cause-filter').value = activeFilters.cause;
   document.getElementById('size-filter').value = activeFilters.size > 0 ? (activeFilters.size / (currentUnits === 'metric' ? 1 / 0.404686 : 1)).toFixed(0) : '';
   document.getElementById('basemap').value = currentBasemap;
   document.getElementById('projection-select').value = currentProjection;
@@ -1493,21 +1381,16 @@ map.on('load', () => {
   document.getElementById('terrain-select').value = terrainMode;
   document.getElementById('terrain-exaggeration').value = terrainExaggeration;
 
-  setupTerrain(terrainMode, terrainExaggeration);
-
-  updateBorders();
-  loadInitialData();
+  loadFireIndex();
 });
 
 document.getElementById('projection-select').addEventListener('change', e => {
   setupProjection(e.target.value);
   saveSettings();
-  updateViewportData();
 });
 
 document.getElementById('borders-select').addEventListener('change', () => {
   updateBorders();
-  updateViewportData();
 });
 
 // ---- Filter event listeners ----
@@ -1519,17 +1402,11 @@ function applyYearFilter() {
   activeFilters.yearMin = Math.min(minY, maxY);
   activeFilters.yearMax = Math.max(minY, maxY);
   updateHash();
-  if (dataLoaded) applyFireLayers();
+  applyFireLayers();
 }
 
 document.getElementById('year-min').addEventListener('change', applyYearFilter);
 document.getElementById('year-max').addEventListener('change', applyYearFilter);
-
-document.getElementById('cause-filter').addEventListener('change', e => {
-  activeFilters.cause = e.target.value;
-  updateHash();
-  if (dataLoaded) applyFireLayers();
-});
 
 document.getElementById('size-filter').addEventListener('input', e => {
   // value is always in acres; when metric, user types ha and we convert
@@ -1542,7 +1419,7 @@ document.getElementById('size-filter').addEventListener('input', e => {
     activeFilters.size = raw * (toAcres[currentUnits] || 1);
   }
   updateHash();
-  if (dataLoaded) applyFireLayers();
+  applyFireLayers();
 });
 
 document.getElementById('basemap').addEventListener('change', e => {
@@ -1561,14 +1438,10 @@ document.getElementById('opacity-slider').addEventListener('input', e => {
     opacityVal * 0.75
   ];
 
-  if (map.getLayer('fires-fill-lowres')) {
-    map.setPaintProperty('fires-fill-lowres', 'fill-opacity', opacityExpr);
-  }
-  if (map.getLayer('fires-fill-midres')) {
-    map.setPaintProperty('fires-fill-midres', 'fill-opacity', opacityExpr);
-  }
-  if (map.getLayer('fires-fill')) {
-    map.setPaintProperty('fires-fill', 'fill-opacity', opacityExpr);
+  for (const src of FIRE_SOURCES) {
+    if (map.getLayer(src.fillId)) {
+      map.setPaintProperty(src.fillId, 'fill-opacity', opacityExpr);
+    }
   }
 });
 
@@ -1584,13 +1457,49 @@ document.getElementById('opacity-row').addEventListener('wheel', e => {
   slider.dispatchEvent(new Event('input'));
 });
 
+// ---- Scrollable controls (wheel to adjust numbers & cycle dropdowns) ----
+function makeNumberScrollable(el, getStep, min, max, eventName = 'change') {
+  if (!el) return;
+  el.addEventListener('wheel', e => {
+    e.preventDefault();
+    const cur = parseFloat(el.value) || 0;
+    const step = typeof getStep === 'function' ? getStep(cur) : getStep;
+    const next = Math.min(max, Math.max(min, +(cur + (e.deltaY > 0 ? -step : step)).toFixed(2)));
+    el.value = next;
+    el.dispatchEvent(new Event(eventName));
+  }, { passive: false });
+}
+
+makeNumberScrollable(document.getElementById('year-min'), 1, 1870, 2026, 'change');
+makeNumberScrollable(document.getElementById('year-max'), 1, 1870, 2026, 'change');
+makeNumberScrollable(
+  document.getElementById('size-filter'),
+  v => (v >= 10000 ? 1000 : v >= 1000 ? 100 : v >= 100 ? 50 : 10),
+  0,
+  10000000,
+  'input'
+);
+makeNumberScrollable(document.getElementById('terrain-exaggeration'), 0.2, 0, 20, 'input');
+
+document.querySelectorAll('#settings-menu select').forEach(sel => {
+  sel.addEventListener('wheel', e => {
+    e.preventDefault();
+    const dir = e.deltaY > 0 ? 1 : -1;
+    const nextIdx = Math.min(sel.options.length - 1, Math.max(0, sel.selectedIndex + dir));
+    if (nextIdx !== sel.selectedIndex) {
+      sel.selectedIndex = nextIdx;
+      sel.dispatchEvent(new Event('change'));
+    }
+  }, { passive: false });
+});
+
 document.getElementById('units-select').addEventListener('change', e => {
   currentUnits = e.target.value;
   saveSettings();
   // Update size-filter placeholder
   document.getElementById('size-filter').placeholder =
     currentUnits === 'metric' ? 'min size (ha)' : 'min size';
-  if (dataLoaded) applyFireLayers();
+  applyFireLayers();
 });
 
 document.getElementById('theme-select').addEventListener('change', e => {
@@ -1601,7 +1510,6 @@ document.getElementById('theme-select').addEventListener('change', e => {
 document.getElementById('terrain-select').addEventListener('change', e => {
   setupTerrain(e.target.value, terrainExaggeration);
   saveSettings();
-  updateViewportData();
 });
 
 document.getElementById('terrain-exaggeration').addEventListener('input', e => {
@@ -1609,7 +1517,6 @@ document.getElementById('terrain-exaggeration').addEventListener('input', e => {
   if (!isNaN(val)) {
     setupTerrain(terrainMode, val);
     saveSettings();
-    updateViewportData();
   }
 });
 
@@ -1635,35 +1542,16 @@ window.addEventListener('click', () => {
 document.getElementById('settings-menu').addEventListener('click', (e) => e.stopPropagation());
 
 // ---- Search Feature ----
-function getGeometryCenter(geometry) {
-  if (!geometry) return null;
-  let coords = [];
-  if (geometry.type === 'Point') {
-    coords = [geometry.coordinates];
-  } else if (geometry.type === 'MultiPoint' || geometry.type === 'LineString') {
-    coords = geometry.coordinates;
-  } else if (geometry.type === 'MultiLineString' || geometry.type === 'Polygon') {
-    coords = geometry.coordinates.flat(1);
-  } else if (geometry.type === 'MultiPolygon') {
-    coords = geometry.coordinates.flat(2);
+function getFeatureCenter(feat) {
+  if (feat && Array.isArray(feat.bbox) && feat.bbox.length === 4) {
+    const [minLng, minLat, maxLng, maxLat] = feat.bbox;
+    return {
+      lng: (minLng + maxLng) / 2,
+      lat: (minLat + maxLat) / 2,
+      bounds: [[minLng, minLat], [maxLng, maxLat]]
+    };
   }
-  if (coords.length === 0) return null;
-
-  let minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
-  for (const c of coords) {
-    if (Array.isArray(c) && c.length >= 2) {
-      const lng = c[0], lat = c[1];
-      if (lng < minLng) minLng = lng;
-      if (lng > maxLng) maxLng = lng;
-      if (lat < minLat) minLat = lat;
-      if (lat > maxLat) maxLat = lat;
-    }
-  }
-  return {
-    lng: (minLng + maxLng) / 2,
-    lat: (minLat + maxLat) / 2,
-    bounds: [[minLng, minLat], [maxLng, maxLat]]
-  };
+  return null;
 }
 
 function searchFires(query) {
@@ -1706,13 +1594,14 @@ function renderSearchResults(fires, places) {
       const valueText = formatAcresValue(acresVal);
       const unit = UNIT_LABEL[currentUnits] || 'acres';
 
-      const yearColor = interpolateColor(YEAR_COLOR_STOPS, year);
+      const yearColor = interpolateColor(getYearColorStops(), year);
       const sizeColor = interpolateColor(SIZE_COLOR_STOPS, acresVal);
 
+      const stateCode = f.properties.st || '';
       const yearSpan = year ? `<span style="color:${yearColor}; font-weight:600;">${year}</span>` : '';
       const sizeSpan = acresVal ? `<span style="color:${sizeColor}; font-weight:600;">${valueText}</span> <span style="color:var(--text-dim);">${unit}</span>` : '';
-      const separator = (year && acresVal) ? ` <span style="color:var(--text-dim);">·</span> ` : '';
-      const desc = `${yearSpan}${separator}${sizeSpan}`;
+      const stateSpan = stateCode ? `<span style="color:var(--text-dim); font-weight:600;">${escHtml(stateCode)}</span>` : '';
+      const desc = [stateSpan, yearSpan, sizeSpan].filter(Boolean).join(` <span style="color:var(--text-dim);">·</span> `);
 
       html += `
         <div class="search-result-item" data-type="fire" data-index="${idx}">
@@ -1727,7 +1616,7 @@ function renderSearchResults(fires, places) {
     html += `<div class="search-results-section-header">Places</div>`;
     places.forEach((p, idx) => {
       html += `
-        <div class="search-result-item" data-type="place" data-lat="${p.lat}" data-lon="${p.lon}">
+        <div class="search-result-item" data-type="place" data-lat="${p.lat}" data-lon="${p.lon}" data-name="${escHtml(p.display_name)}">
           <span>${escHtml(p.display_name)}</span>
         </div>
       `;
@@ -1748,7 +1637,7 @@ function renderSearchResults(fires, places) {
       if (type === 'fire') {
         const idx = parseInt(item.getAttribute('data-index'));
         const feat = fires[idx];
-        const center = getGeometryCenter(feat.geometry);
+        const center = getFeatureCenter(feat);
         if (center) {
           if (center.bounds) {
             map.fitBounds(center.bounds, { padding: 40, maxZoom: 14 });
@@ -1775,7 +1664,9 @@ function renderSearchResults(fires, places) {
       } else if (type === 'place') {
         const lat = parseFloat(item.getAttribute('data-lat'));
         const lon = parseFloat(item.getAttribute('data-lon'));
+        const placeName = item.getAttribute('data-name') || 'Selected Location';
         map.flyTo({ center: [lon, lat], zoom: 10 });
+        showLocationPopup(lon, lat, placeName.split(',').slice(0, 2).join(','));
       }
 
       searchResults.style.display = 'none';
@@ -1884,16 +1775,18 @@ function renderMobileSearchResults(fires, places) {
       const valueText = formatAcresValue(acresVal);
       const unit = UNIT_LABEL[currentUnits] || 'acres';
 
-      const yearColor = interpolateColor(YEAR_COLOR_STOPS, year);
+      const yearColor = interpolateColor(getYearColorStops(), year);
       const sizeColor = interpolateColor(SIZE_COLOR_STOPS, acresVal);
+      const stateCode = f.properties.st || '';
       const yearSpan = year ? `<span style="color:${yearColor}; font-weight:600;">${year}</span>` : '';
       const sizeSpan = acresVal ? `<span style="color:${sizeColor}; font-weight:600;">${valueText}</span> <span style="color:var(--text-dim);">${unit}</span>` : '';
-      const separator = (year && acresVal) ? ` <span style="color:var(--text-dim);">·</span> ` : '';
+      const stateSpan = stateCode ? `<span style="color:var(--text-dim); font-weight:600;">${escHtml(stateCode)}</span>` : '';
+      const mobileDesc = [stateSpan, yearSpan, sizeSpan].filter(Boolean).join(` <span style="color:var(--text-dim);">·</span> `);
 
       html += `
         <div class="mobile-result-item" data-type="fire" data-index="${idx}">
           <strong>${escHtml(name)} Fire</strong>
-          <span style="font-size:11px;">${yearSpan}${separator}${sizeSpan}</span>
+          <span style="font-size:11px;">${mobileDesc}</span>
         </div>
       `;
     });
@@ -1903,7 +1796,7 @@ function renderMobileSearchResults(fires, places) {
     html += `<div class="search-results-section-header">Places</div>`;
     places.forEach((p) => {
       html += `
-        <div class="mobile-result-item" data-type="place" data-lat="${p.lat}" data-lon="${p.lon}">
+        <div class="mobile-result-item" data-type="place" data-lat="${p.lat}" data-lon="${p.lon}" data-name="${escHtml(p.display_name)}">
           <span>${escHtml(p.display_name)}</span>
         </div>
       `;
@@ -1923,7 +1816,7 @@ function renderMobileSearchResults(fires, places) {
       if (type === 'fire') {
         const idx = parseInt(item.getAttribute('data-index'));
         const feat = fires[idx];
-        const center = getGeometryCenter(feat.geometry);
+        const center = getFeatureCenter(feat);
         if (center) {
           if (center.bounds) {
             map.fitBounds(center.bounds, { padding: 40, maxZoom: 14 });
@@ -1950,7 +1843,9 @@ function renderMobileSearchResults(fires, places) {
       } else if (type === 'place') {
         const lat = parseFloat(item.getAttribute('data-lat'));
         const lon = parseFloat(item.getAttribute('data-lon'));
+        const placeName = item.getAttribute('data-name') || 'Selected Location';
         map.flyTo({ center: [lon, lat], zoom: 10 });
+        showLocationPopup(lon, lat, placeName.split(',').slice(0, 2).join(','));
       }
 
       closeMobileSearch();
