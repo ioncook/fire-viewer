@@ -44,7 +44,8 @@ EUROPE_EXCLUDED = {
     "Luxembourg", "Macedonia", "Montenegro", "Morocco", "Netherlands", "Northern Cyprus",
     "Norway", "Poland", "Portugal", "Republic of Serbia", "Romania", "Slovakia",
     "Slovenia", "Spain", "Sweden", "Switzerland", "Tunisia", "Turkey", "Ukraine",
-    "United Kingdom",
+    "United Kingdom", "Lebanon", "Syria", "Israel", "West Bank", "Jordan", "Libya",
+    "Egypt", "Kosovo", "Moldova", "Georgia", "Armenia", "Azerbaijan",
 }
 
 ERAS = [
@@ -191,6 +192,9 @@ def main():
                             continue
 
                         b = geom.bounds
+                        # Skip antimeridian-wrapping polygons that create horizontal streaks across the Arctic
+                        if (b[2] - b[0]) > 100.0:
+                            continue
                         cx = (b[0] + b[2]) / 2.0
                         cy = (b[1] + b[3]) / 2.0
                         if len(tree.query(Point(cx, cy), predicate="intersects")) > 0:

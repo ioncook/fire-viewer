@@ -17,7 +17,7 @@ let dataLoaded = false;
 let terrainMode = 'off';
 let terrainExaggeration = 1.5;
 let currentProjection = 'mercator'; // 'mercator' | 'globe'
-let currentBorders = 'county';
+let currentBorders = 'state';
 
 // ---- Settings Persistence ----
 function saveSettings() {
@@ -258,6 +258,7 @@ const map = new maplibregl.Map({
   center: [-116.0, 44.0],
   zoom: 4.0,
   maxZoom: 16,
+  maxPitch: 75,
   antialias: true,
   trackResize: true,
   attributionControl: true,
@@ -306,7 +307,8 @@ const COVERED_COUNTRIES = [
   'Luxembourg', 'Macedonia', 'Montenegro', 'Morocco', 'Netherlands', 'Northern Cyprus',
   'Norway', 'Poland', 'Portugal', 'Republic of Serbia', 'Romania', 'Slovakia',
   'Slovenia', 'Spain', 'Sweden', 'Switzerland', 'Tunisia', 'Turkey', 'Ukraine',
-  'United Kingdom'
+  'United Kingdom', 'Lebanon', 'Syria', 'Israel', 'West Bank', 'Jordan', 'Libya',
+  'Egypt', 'Kosovo', 'Moldova', 'Georgia', 'Armenia', 'Azerbaijan'
 ];
 
 // ---- Fire PMTiles Sources (with bounds & maxzoom so MapLibre only fetches relevant tiles) ----
@@ -380,11 +382,42 @@ function setupBasemap(id) {
   map.setStyle(getBasemapStyle(id));
 }
 
-// ---- Projection setup ----
+// ---- Projection setup (auto globe <= z4.8, flat >= z5.2 with hysteresis; runs on next animation frame while moving) ----
+let projectionSwitchPending = false;
+function updateAutoProjection() {
+  const z = map.getZoom();
+  const target = currentProjection === 'globe'
+    ? (z >= 5.2 ? 'mercator' : 'globe')
+    : (z <= 4.8 ? 'globe' : 'mercator');
+  if (target === currentProjection || projectionSwitchPending) return;
+  projectionSwitchPending = true;
+  requestAnimationFrame(() => {
+    projectionSwitchPending = false;
+    const zNow = map.getZoom();
+    const latestTarget = currentProjection === 'globe'
+      ? (zNow >= 5.2 ? 'mercator' : 'globe')
+      : (zNow <= 4.8 ? 'globe' : 'mercator');
+    if (latestTarget === currentProjection) return;
+    currentProjection = latestTarget;
+    if (latestTarget === 'globe' && terrainMode === '3d') {
+      map.setTerrain(null);
+    }
+    map.setProjection({ type: latestTarget });
+    if (latestTarget === 'mercator' && terrainMode === '3d' && map.getSource('terrain-source')) {
+      map.setTerrain({ source: 'terrain-source', exaggeration: terrainExaggeration });
+    }
+  });
+}
+
 function setupProjection(type) {
   currentProjection = type;
+  if (type === 'globe' && terrainMode === '3d') {
+    map.setTerrain(null);
+  }
   map.setProjection({ type: type });
 }
+
+map.on('zoom', updateAutoProjection);
 
 // ---- 3D Terrain & Hillshade ----
 function setupTerrain(mode, exaggeration = terrainExaggeration) {
@@ -402,7 +435,9 @@ function setupTerrain(mode, exaggeration = terrainExaggeration) {
         maxzoom: 15
       });
     }
-    map.setTerrain({ source: 'terrain-source', exaggeration: terrainExaggeration });
+    if (currentProjection !== 'globe') {
+      map.setTerrain({ source: 'terrain-source', exaggeration: terrainExaggeration });
+    }
   } else {
     map.setTerrain(null);
     try {
@@ -521,16 +556,41 @@ function buildColorExpression() {
   return base;
 }
 
+function buildFillOpacityExpression() {
+  const base = opacityVal * 0.75;
+  const hoverBump = Math.min(base + 0.12, 1.0);
+  if (popupActiveId !== null && popupStackIds.length > 0) {
+    return ['case',
+      ['==', ['id'], popupActiveId],
+      ['case', ['boolean', ['feature-state', 'hover'], false], hoverBump, base],
+      0.0
+    ];
+  }
+  return ['case',
+    ['boolean', ['feature-state', 'hover'], false],
+    hoverBump,
+    base
+  ];
+}
+
+function buildLineOpacityExpression() {
+  if (popupActiveId !== null && popupStackIds.length > 0) {
+    return ['case',
+      ['in', ['id'], ['literal', popupStackIds]],
+      1.0,
+      0.0
+    ];
+  }
+  return 1.0;
+}
+
 // ---- Apply layers ----
 function applyFireLayers() {
   if (dataLoaded) updateStats();
   const colorExpr = buildColorExpression();
   const filterExpr = buildMapFilter();
-  const opacityExpr = ['case',
-    ['any', ['boolean', ['feature-state', 'hover'], false], ['boolean', ['feature-state', 'popup'], false]],
-    Math.min(opacityVal + 0.35, 1.0),
-    opacityVal * 0.75
-  ];
+  const opacityExpr = buildFillOpacityExpression();
+  const lineOpacityExpr = buildLineOpacityExpression();
 
   for (const src of FIRE_SOURCES) {
     if (map.getSource(src.id)) {
@@ -542,6 +602,7 @@ function applyFireLayers() {
       if (map.getLayer(src.outlineId)) {
         map.setFilter(src.outlineId, filterExpr);
         map.setPaintProperty(src.outlineId, 'line-color', colorExpr);
+        map.setPaintProperty(src.outlineId, 'line-opacity', lineOpacityExpr);
       }
       if (popupActiveId !== null) {
         try {
@@ -570,18 +631,58 @@ let hoveredId = null;
 let hoveredSource = null;
 let popupActiveId = null;
 let popupActiveSource = null;
+let popupStackIds = [];
+let mobilePinMarker = null;
+
+function setMobilePin(lng, lat) {
+  clearMobilePin();
+  if (window.innerWidth > 600) return;
+  const el = document.createElement('div');
+  el.className = 'mobile-pin-crosshair';
+  mobilePinMarker = new maplibregl.Marker({ element: el, anchor: 'center' })
+    .setLngLat([lng, lat])
+    .addTo(map);
+}
+
+function clearMobilePin() {
+  if (mobilePinMarker) {
+    mobilePinMarker.remove();
+    mobilePinMarker = null;
+  }
+}
+
+function clearHover() {
+  if (hoveredId !== null && hoveredSource !== null) {
+    try {
+      map.setFeatureState({ source: hoveredSource, sourceLayer: 'fires', id: hoveredId }, { hover: false });
+    } catch (err) {}
+    hoveredId = null;
+    hoveredSource = null;
+  }
+}
+
+map.getCanvas().addEventListener('mouseleave', clearHover);
+map.on('dragstart', clearHover);
 
 function setupFireLayerEvents(layerId, sourceId) {
   map.on('mousemove', layerId, (e) => {
-    map.getCanvas().style.cursor = 'pointer';
+    if (isNavActive) return;
     if (e.features && e.features.length > 0) {
-      const sorted = e.features.slice().sort((a, b) => (a.properties.ac || 0) - (b.properties.ac || 0));
+      // When a popup is open, only hover the focused fire (not unfocused stack outlines)
+      const visibleFeats = (popupActiveId !== null)
+        ? e.features.filter(f => f.id === popupActiveId)
+        : e.features;
+      if (visibleFeats.length === 0) {
+        clearHover();
+        if (!map.isMoving()) map.getCanvas().style.cursor = 'grab';
+        return;
+      }
+      map.getCanvas().style.cursor = 'pointer';
+      const sorted = visibleFeats.slice().sort((a, b) => (a.properties.ac || 0) - (b.properties.ac || 0));
       const topFeature = sorted[0];
 
       if (hoveredId !== null && (hoveredId !== topFeature.id || hoveredSource !== sourceId)) {
-        try {
-          map.setFeatureState({ source: hoveredSource, sourceLayer: 'fires', id: hoveredId }, { hover: false });
-        } catch (err) {}
+        clearHover();
       }
       if (topFeature.id !== undefined) {
         hoveredId = topFeature.id;
@@ -592,24 +693,47 @@ function setupFireLayerEvents(layerId, sourceId) {
   });
 
   map.on('mouseleave', layerId, () => {
-    if (!map.isMoving()) map.getCanvas().style.cursor = 'grab';
-    if (hoveredId !== null && hoveredSource !== null) {
-      try {
-        map.setFeatureState({ source: hoveredSource, sourceLayer: 'fires', id: hoveredId }, { hover: false });
-      } catch (err) {}
-    }
-    hoveredId = null;
-    hoveredSource = null;
+    if (!isNavActive && !map.isMoving()) map.getCanvas().style.cursor = 'grab';
+    clearHover();
   });
 
   map.on('click', layerId, (e) => {
     if (!e.features || e.features.length === 0) return;
 
-    clickFeatures = e.features.slice().sort((a, b) =>
+    // Query ALL fire sources at the click point
+    const activeFillLayers = FIRE_SOURCES.map(s => s.fillId).filter(id => map.getLayer(id));
+    const allAtPoint = map.queryRenderedFeatures(e.point, { layers: activeFillLayers });
+    if (allAtPoint.length === 0) return;
+
+    // If a fire popup is already open and the user clicked OFF the selected fire
+    // (even if an invisible non-stack fire is underneath), just close the popup.
+    if (popupActiveId !== null && currentPopup && currentPopup.isOpen()) {
+      const clickedInsideSelected = allAtPoint.some(f => f.id === popupActiveId);
+      if (!clickedInsideSelected) {
+        currentPopup.remove();
+        return;
+      }
+    }
+
+    // Deduplicate by feature id and near-identical (year, rounded acres) duplicates
+    const seenIds = new Set();
+    const seenSig = new Set();
+    const uniqueFeats = [];
+    for (const f of allAtPoint) {
+      if (f.id !== undefined && seenIds.has(f.id)) continue;
+      const sig = `${f.properties.y || 0}_${Math.round((f.properties.ac || 0) / 10)}`;
+      if (seenSig.has(sig)) continue;
+      if (f.id !== undefined) seenIds.add(f.id);
+      seenSig.add(sig);
+      uniqueFeats.push(f);
+    }
+
+    clickFeatures = uniqueFeats.sort((a, b) =>
       (a.properties.ac || 0) - (b.properties.ac || 0) ||
       (b.properties.y || 0) - (a.properties.y || 0)
     );
-    clickIndex = 0;
+    const prevIdx = popupActiveId !== null ? clickFeatures.findIndex(f => f.id === popupActiveId) : -1;
+    clickIndex = prevIdx >= 0 ? prevIdx : 0;
     currentPopupLngLat = e.lngLat;
     currentCounty = '';
 
@@ -717,6 +841,28 @@ function setPopupHighlight(id, active) {
   }
 }
 
+function enablePopupWheelPassthrough(popupEl) {
+  if (!popupEl || popupEl._wheelBound) return;
+  popupEl._wheelBound = true;
+  popupEl.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    map.getCanvas().dispatchEvent(new WheelEvent('wheel', {
+      deltaX: e.deltaX,
+      deltaY: e.deltaY,
+      deltaZ: e.deltaZ,
+      deltaMode: e.deltaMode,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      ctrlKey: e.ctrlKey,
+      shiftKey: e.shiftKey,
+      altKey: e.altKey,
+      metaKey: e.metaKey,
+      bubbles: true,
+      cancelable: true
+    }));
+  }, { passive: false });
+}
+
 function setupMobilePullDown(popup, popupEl) {
   if (!popupEl) return;
   let startY = 0;
@@ -782,11 +928,14 @@ function setupMobilePullDown(popup, popupEl) {
 }
 
 function clearAllFireHighlights() {
+  const hadSelection = popupActiveId !== null || popupStackIds.length > 0;
   if (popupActiveId !== null) {
     setPopupHighlight(popupActiveId, false);
     popupActiveId = null;
     popupActiveSource = null;
   }
+  popupStackIds = [];
+  clearMobilePin();
   if (hoveredId !== null && hoveredSource !== null) {
     try {
       map.setFeatureState({ source: hoveredSource, sourceLayer: 'fires', id: hoveredId }, { hover: false });
@@ -794,18 +943,25 @@ function clearAllFireHighlights() {
     hoveredId = null;
     hoveredSource = null;
   }
+  if (hadSelection) {
+    applyFireLayers();
+  }
 }
 
 function renderFirePopup() {
   const html = buildFirePopupHTML();
 
   const feat = clickFeatures[clickIndex];
+  popupStackIds = clickFeatures
+    .map(f => f && f.id)
+    .filter(id => id !== undefined && id !== null);
   if (feat && feat.id !== undefined) {
-    if (popupActiveId !== null && popupActiveId !== feat.id) {
-      setPopupHighlight(popupActiveId, false);
-    }
     popupActiveId = feat.id;
-    setPopupHighlight(popupActiveId, true);
+  }
+  applyFireLayers();
+
+  if (currentPopupLngLat) {
+    setMobilePin(currentPopupLngLat.lng, currentPopupLngLat.lat);
   }
 
   if (currentPopup && currentPopup.isOpen()) {
@@ -826,18 +982,28 @@ function renderFirePopup() {
     });
 
     currentPopup.addTo(map);
+    enablePopupWheelPassthrough(currentPopup.getElement());
     if (window.innerWidth <= 600) {
       setupMobilePullDown(currentPopup, currentPopup.getElement());
     }
   }
 }
 
-// Global Esc key listener
+// Global Esc & Arrow key listener (arrow keys step through fire stack when open)
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && currentPopup) {
     currentPopup.remove();
+    return;
   }
-});
+  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+      currentPopup && currentPopup.isOpen() && clickFeatures.length > 1) {
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    e.preventDefault();
+    e.stopPropagation();
+    window.firePopupNav(e.key === 'ArrowLeft' ? -1 : 1);
+  }
+}, true);
 
 // Global color mode switcher (called from popup links)
 window.setColorMode = function (mode) {
@@ -881,67 +1047,16 @@ map.on('rotate', updateCompassRotation);
 map.on('move', updateCompassRotation);
 
 let lastRightClick = 0;
-map.getCanvas().addEventListener('contextmenu', (e) => {
-  const now = Date.now();
-  if (now - lastRightClick < 500) {
-    e.preventDefault();
-    resetCompass();
+let rightClickTimer = null;
+let rightDownPos = null;
+
+map.getCanvas().addEventListener('mousedown', (e) => {
+  if (e.button === 2) {
+    rightDownPos = { x: e.clientX, y: e.clientY };
   }
-  lastRightClick = now;
 });
 
-function buildLocationPopupHTML(title, lng, lat) {
-  const latStr = lat.toFixed(3);
-  const lngDisp = Math.abs(lng).toFixed(3);
-  const lngHem = lng < 0 ? 'W' : 'E';
-  const latHem = lat >= 0 ? 'N' : 'S';
-  const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
-  return `
-    <div class="popup-inner" style="border-left: 3px solid var(--text-dim);">
-      <div class="popup-title" style="margin-bottom:4px;">${escHtml(title)}</div>
-      <div style="font-size:10px; color:var(--text-dim); font-weight:500;">
-        <a href="${googleMapsUrl}" target="_blank" style="color:inherit; text-decoration:underline; text-underline-offset:2px;">${Math.abs(lat).toFixed(3)}°${latHem}, ${lngDisp}°${lngHem}</a>
-      </div>
-    </div>`;
-}
-
-function showLocationPopup(lng, lat, title) {
-  if (popupActiveId !== null) {
-    setPopupHighlight(popupActiveId, false);
-    popupActiveId = null;
-    popupActiveSource = null;
-  }
-  clickFeatures = [];
-  currentPopupLngLat = new maplibregl.LngLat(lng, lat);
-  const html = buildLocationPopupHTML(title, lng, lat);
-  if (currentPopup && currentPopup.isOpen()) {
-    currentPopup.setLngLat(currentPopupLngLat).setHTML(html);
-  } else {
-    if (currentPopup) currentPopup.remove();
-    currentPopup = new maplibregl.Popup({
-      maxWidth: '420px',
-      closeButton: true,
-      anchor: 'bottom',
-      closeOnClick: false
-    })
-      .setLngLat(currentPopupLngLat)
-      .setHTML(html)
-      .addTo(map);
-    if (window.innerWidth <= 600) {
-      setupMobilePullDown(currentPopup, currentPopup.getElement());
-    }
-  }
-}
-
-// Show location popup when clicking on empty map area (no fire)
-map.on('click', (e) => {
-  const activeFillLayers = FIRE_SOURCES.map(s => s.fillId).filter(id => map.getLayer(id));
-  const features = activeFillLayers.length > 0
-    ? map.queryRenderedFeatures(e.point, { layers: activeFillLayers })
-    : [];
-  if (features.length > 0) return;
-
-  const { lng, lat } = e.lngLat;
+function openReverseGeocodedLocationPopup(lng, lat) {
   showLocationPopup(lng, lat, 'Loading location…');
 
   fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=12`)
@@ -961,6 +1076,220 @@ map.on('click', (e) => {
         currentPopup.setHTML(buildLocationPopupHTML('Selected Location', lng, lat));
       }
     });
+}
+
+map.on('contextmenu', (e) => {
+  if (e.originalEvent) e.originalEvent.preventDefault();
+  // Ignore contextmenu if the user was right-click dragging (rotating/pitching)
+  if (rightDownPos && e.originalEvent) {
+    const moved = Math.hypot(e.originalEvent.clientX - rightDownPos.x, e.originalEvent.clientY - rightDownPos.y);
+    if (moved > 5) {
+      rightDownPos = null;
+      return;
+    }
+  }
+  rightDownPos = null;
+
+  const now = Date.now();
+  if (now - lastRightClick < 400) {
+    if (rightClickTimer) {
+      clearTimeout(rightClickTimer);
+      rightClickTimer = null;
+    }
+    resetCompass();
+  } else {
+    const { lng, lat } = e.lngLat;
+    if (rightClickTimer) clearTimeout(rightClickTimer);
+    rightClickTimer = setTimeout(() => {
+      rightClickTimer = null;
+      openReverseGeocodedLocationPopup(lng, lat);
+    }, 320);
+  }
+  lastRightClick = now;
+});
+
+// ---- Middle-click pivot zoom/rotate navigation (from climate-visualizer) ----
+let isNavActive = false, wasNavActiveOnDown = false, middleStartPos = { x: 0, y: 0 }, middleCurrentPos = { x: 0, y: 0 }, middleStartLlngLat = null, isDraggingNav = false, smoothedProj = null, navSmoothX = 0, navSmoothY = 0, middleStartTime = 0, navCanvasRect = null;
+const crosshair = document.getElementById('nav-crosshair');
+const terrainSelectEl = document.getElementById('terrain-select');
+window.addEventListener('resize', () => { navCanvasRect = null; }, { passive: true });
+
+map.getCanvas().addEventListener('mousedown', (e) => {
+  if (e.button === 1) e.preventDefault();
+});
+
+map.getCanvas().addEventListener('pointerdown', (e) => {
+  if (window.innerWidth < 600) return;
+  document.body.classList.add('grabbing');
+  if (e.button === 1 && e.pointerType !== 'touch') {
+    e.preventDefault();
+    wasNavActiveOnDown = isNavActive;
+    if (isNavActive) return;
+    middleStartTime = Date.now();
+    middleStartPos = { x: e.clientX, y: e.clientY };
+    middleCurrentPos = { x: e.clientX, y: e.clientY };
+    navSmoothX = 0; navSmoothY = 0; isDraggingNav = false; isNavActive = true;
+    map.getCanvas().style.cursor = '';
+    navCanvasRect = map.getCanvas().getBoundingClientRect();
+    const pivot = map.unproject([e.clientX - navCanvasRect.left, e.clientY - navCanvasRect.top]);
+    middleStartLlngLat = (!isNaN(pivot.lng) && !isNaN(pivot.lat)) ? pivot : null;
+    smoothedProj = null;
+    if (crosshair) {
+      crosshair.style.left = e.clientX + 'px';
+      crosshair.style.top = e.clientY + 'px';
+      crosshair.style.display = 'block';
+    }
+    map.triggerRepaint();
+  }
+});
+
+window.addEventListener('pointermove', (e) => {
+  if (isNavActive) {
+    middleCurrentPos = { x: e.clientX, y: e.clientY };
+    if (!isDraggingNav && Math.hypot(e.clientX - middleStartPos.x, e.clientY - middleStartPos.y) > 10) {
+      isDraggingNav = true;
+    }
+  }
+}, { passive: true });
+
+window.addEventListener('pointerup', (e) => {
+  document.body.classList.remove('grabbing');
+  ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'].forEach(d => document.body.classList.remove('nav-' + d));
+  if (e.button === 1 && isNavActive) {
+    if (isDraggingNav || Date.now() - middleStartTime > 300 || wasNavActiveOnDown) {
+      isNavActive = false;
+      if (crosshair) crosshair.style.display = 'none';
+    }
+  } else if (e.button === 0 && isNavActive) {
+    isNavActive = false;
+    if (crosshair) crosshair.style.display = 'none';
+  }
+  if (!isNavActive) {
+    ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'].forEach(d => document.body.classList.remove('nav-' + d));
+    currentNavDir = '';
+    navSmoothX = 0;
+    navSmoothY = 0;
+  }
+});
+
+let currentNavDir = '';
+map.on('render', () => {
+  if (!isNavActive) return;
+  let dx = middleCurrentPos.x - middleStartPos.x, dy = middleCurrentPos.y - middleStartPos.y;
+  if (Math.abs(dx) < 5 && Math.abs(dy) < 5) { dx = 0; dy = 0; }
+  else {
+    if (Math.abs(dy) > Math.abs(dx) * 10.0) dx = 0;
+    else if (Math.abs(dx) > Math.abs(dy) * 10.0) dy = 0;
+  }
+
+  let nextDir = '';
+  if (dx !== 0 || dy !== 0) {
+    if (Math.abs(dy) >= Math.abs(dx)) nextDir = dy > 0 ? 's' : 'n';
+    else nextDir = dx > 0 ? 'e' : 'w';
+  }
+  if (nextDir !== currentNavDir) {
+    ['n', 'e', 's', 'w'].forEach(d => document.body.classList.remove('nav-' + d));
+    if (nextDir) document.body.classList.add('nav-' + nextDir);
+    currentNavDir = nextDir;
+  }
+
+  const is3D = terrainSelectEl && terrainSelectEl.value === '3d';
+  if (is3D) {
+    navSmoothX = navSmoothX * 0.8 + dx * 0.2;
+    navSmoothY = navSmoothY * 0.8 + dy * 0.2;
+  } else {
+    navSmoothX = dx;
+    navSmoothY = dy;
+  }
+  if (navSmoothX !== 0 || navSmoothY !== 0) {
+    const currentZoom = map.getZoom();
+    const minZoom = 1.5, maxZoom = is3D ? 11 : 14, softMargin = 1.5;
+    let zoomDelta = -navSmoothY * 0.0005;
+    if (zoomDelta > 0) {
+      const dist = maxZoom - currentZoom;
+      if (dist <= 0) zoomDelta = 0;
+      else if (dist < softMargin) zoomDelta = Math.min(zoomDelta * (dist / softMargin), dist * 0.5);
+    } else if (zoomDelta < 0) {
+      const dist = currentZoom - minZoom;
+      if (dist <= 0) zoomDelta = 0;
+      else if (dist < softMargin) zoomDelta = Math.max(zoomDelta * (dist / softMargin), -dist * 0.5);
+    }
+    map.jumpTo({ zoom: currentZoom + zoomDelta, bearing: map.getBearing() + (navSmoothX * 0.012) });
+    if (middleStartLlngLat) {
+      const rect = navCanvasRect || (navCanvasRect = map.getCanvas().getBoundingClientRect());
+      const rawProj = map.project(middleStartLlngLat);
+      if (!smoothedProj || !is3D) smoothedProj = { x: rawProj.x, y: rawProj.y };
+      else {
+        const rotStr = Math.min(0.3, Math.abs(navSmoothX) * 0.01);
+        const k = 0.5 + rotStr;
+        smoothedProj.x = smoothedProj.x * k + rawProj.x * (1 - k);
+        smoothedProj.y = smoothedProj.y * k + rawProj.y * (1 - k);
+      }
+      const panFactor = is3D ? 0.8 : 1.0;
+      const offX = (smoothedProj.x - (middleStartPos.x - rect.left)) * panFactor;
+      const offY = (smoothedProj.y - (middleStartPos.y - rect.top)) * panFactor;
+      if (!isNaN(offX) && (Math.abs(offX) > 0.05 || Math.abs(offY) > 0.05)) {
+        if (Math.abs(offX) < 150 && Math.abs(offY) < 150) map.panBy([offX, offY], { duration: 0 });
+      }
+    }
+  }
+  map.triggerRepaint();
+});
+
+function buildLocationPopupHTML(title, lng, lat) {
+  const latStr = lat.toFixed(3);
+  const lngDisp = Math.abs(lng).toFixed(3);
+  const lngHem = lng < 0 ? 'W' : 'E';
+  const latHem = lat >= 0 ? 'N' : 'S';
+  const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+  return `
+    <div class="popup-inner" style="border-left: 3px solid var(--text-dim);">
+      <div class="popup-title" style="margin-bottom:4px;">${escHtml(title)}</div>
+      <div style="font-size:10px; color:var(--text-dim); font-weight:500;">
+        <a href="${googleMapsUrl}" target="_blank" style="color:inherit; text-decoration:underline; text-underline-offset:2px;">${Math.abs(lat).toFixed(3)}°${latHem}, ${lngDisp}°${lngHem}</a>
+      </div>
+    </div>`;
+}
+
+function showLocationPopup(lng, lat, title) {
+  clearAllFireHighlights();
+  clickFeatures = [];
+  currentPopupLngLat = new maplibregl.LngLat(lng, lat);
+  setMobilePin(lng, lat);
+  const html = buildLocationPopupHTML(title, lng, lat);
+  if (currentPopup && currentPopup.isOpen()) {
+    currentPopup.setLngLat(currentPopupLngLat).setHTML(html);
+  } else {
+    if (currentPopup) currentPopup.remove();
+    currentPopup = new maplibregl.Popup({
+      maxWidth: '420px',
+      closeButton: true,
+      anchor: 'bottom',
+      closeOnClick: false
+    })
+      .setLngLat(currentPopupLngLat)
+      .setHTML(html)
+      .addTo(map);
+    currentPopup.on('close', () => {
+      clearAllFireHighlights();
+    });
+    if (window.innerWidth <= 600) {
+      setupMobilePullDown(currentPopup, currentPopup.getElement());
+    }
+  }
+}
+
+// Left-click on empty map area: just close any open popup
+map.on('click', (e) => {
+  const activeFillLayers = FIRE_SOURCES.map(s => s.fillId).filter(id => map.getLayer(id));
+  const features = activeFillLayers.length > 0
+    ? map.queryRenderedFeatures(e.point, { layers: activeFillLayers })
+    : [];
+  if (features.length > 0) return;
+
+  if (currentPopup && currentPopup.isOpen()) {
+    currentPopup.remove();
+  }
 });
 
 // ---- Utility functions ----
@@ -1361,6 +1690,7 @@ function loadFireIndex() {
 
 // ---- Re-add custom layers whenever style loads (initial load + basemap switch) ----
 map.on('style.load', () => {
+  currentProjection = map.getZoom() < 5.0 ? 'globe' : 'mercator';
   setupProjection(currentProjection);
   addFireLayers();
   updateBorders();
@@ -1373,7 +1703,6 @@ map.on('load', () => {
   document.getElementById('year-max').value = activeFilters.yearMax;
   document.getElementById('size-filter').value = activeFilters.size > 0 ? (activeFilters.size / (currentUnits === 'metric' ? 1 / 0.404686 : 1)).toFixed(0) : '';
   document.getElementById('basemap').value = currentBasemap;
-  document.getElementById('projection-select').value = currentProjection;
   document.getElementById('borders-select').value = currentBorders;
   document.getElementById('units-select').value = currentUnits;
   document.getElementById('opacity-slider').value = opacityVal * 100;
@@ -1382,11 +1711,6 @@ map.on('load', () => {
   document.getElementById('terrain-exaggeration').value = terrainExaggeration;
 
   loadFireIndex();
-});
-
-document.getElementById('projection-select').addEventListener('change', e => {
-  setupProjection(e.target.value);
-  saveSettings();
 });
 
 document.getElementById('borders-select').addEventListener('change', () => {
@@ -1431,12 +1755,7 @@ document.getElementById('basemap').addEventListener('change', e => {
 
 document.getElementById('opacity-slider').addEventListener('input', e => {
   opacityVal = parseInt(e.target.value) / 100;
-
-  const opacityExpr = ['case',
-    ['any', ['boolean', ['feature-state', 'hover'], false], ['boolean', ['feature-state', 'popup'], false]],
-    Math.min(opacityVal + 0.35, 1.0),
-    opacityVal * 0.75
-  ];
+  const opacityExpr = buildFillOpacityExpression();
 
   for (const src of FIRE_SOURCES) {
     if (map.getLayer(src.fillId)) {

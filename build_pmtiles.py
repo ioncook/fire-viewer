@@ -13,6 +13,7 @@ import warnings
 
 import geopandas as gpd
 from shapely.geometry import mapping
+from shapely.strtree import STRtree
 
 warnings.filterwarnings("ignore")
 
@@ -153,12 +154,61 @@ def main():
             "geom": geom,
         }
 
-    print(f"Deduplicated to {len(deduped)} unique fires (skipped {skipped} empty geometries).")
+    print(f"Deduplicated by name to {len(deduped)} unique fires (skipped {skipped} empty geometries).")
+
+    # Spatial deduplication: remove duplicate same-year agency submissions with >75% IoU
+    # Prefer the record with richer metadata (date, name, agency) and higher geometry detail
+    print("Running same-year spatial deduplication (IoU > 0.75)...")
+    by_year = {}
+    for rec in deduped.values():
+        by_year.setdefault(rec["y"], []).append(rec)
+
+    def richness_key(r):
+        has_date = 1 if r["ad"] else 0
+        has_name = 1 if r["n"] and r["n"] != "Unnamed" else 0
+        has_ag = 1 if r["ag"] else 0
+        try:
+            n_pts = len(r["geom"].exterior.coords) if r["geom"].geom_type == "Polygon" else sum(len(p.exterior.coords) for p in r["geom"].geoms)
+        except Exception:
+            n_pts = 0
+        return (has_date + has_name + has_ag, has_date, n_pts, r["ac"])
+
+    spatially_deduped = []
+    spatial_removed = 0
+    for yr, recs in by_year.items():
+        recs.sort(key=richness_key, reverse=True)
+        kept_geoms = []
+        kept_recs = []
+        for rec in recs:
+            g = rec["geom"]
+            if kept_geoms:
+                tree = STRtree(kept_geoms) if len(kept_geoms) > 25 else None
+                candidates = tree.query(g, predicate="intersects") if tree is not None else range(len(kept_geoms))
+                is_dup = False
+                g_area = g.area
+                if g_area > 0:
+                    for idx in candidates:
+                        kg = kept_geoms[idx]
+                        if not g.intersects(kg):
+                            continue
+                        inter_area = g.intersection(kg).area
+                        union_area = g_area + kg.area - inter_area
+                        if union_area > 0 and (inter_area / union_area) > 0.75:
+                            is_dup = True
+                            break
+                if is_dup:
+                    spatial_removed += 1
+                    continue
+            kept_geoms.append(g)
+            kept_recs.append(rec)
+        spatially_deduped.extend(kept_recs)
+
+    print(f"Spatial dedup removed {spatial_removed} duplicate agency polygons -> {len(spatially_deduped)} fires.")
 
     rows = []
     written = 0
     with open(NDJSON_TMP, "w") as ndf:
-        for fire_id, rec in enumerate(deduped.values(), start=1):
+        for fire_id, rec in enumerate(spatially_deduped, start=1):
             geom = rec["geom"]
             try:
                 geom_simp = geom.simplify(0.0003, preserve_topology=True)

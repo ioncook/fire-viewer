@@ -192,13 +192,6 @@ button {
   border-radius: 0 8px 8px 0 !important;
   padding: 6px 10px 10px 10px !important;
   overflow: hidden !important;
-  pointer-events: none;
-}
-
-.maplibregl-popup-close-button,
-.maplibregl-popup a,
-.maplibregl-popup button,
-.maplibregl-popup .popup-mode-link {
   pointer-events: auto;
 }
 
@@ -438,9 +431,81 @@ input:checked+.slider:before {
   background-color: white;
 }
 
+/* Navigation Crosshair & Mobile Pin */
+#nav-crosshair {
+  position: fixed;
+  width: 20px;
+  height: 20px;
+  pointer-events: none;
+  display: none;
+  z-index: 9999;
+  transform: translate(-50%, -50%);
+  mix-blend-mode: difference;
+}
+
+.mobile-pin-crosshair {
+  width: 20px;
+  height: 20px;
+  pointer-events: none;
+  mix-blend-mode: difference;
+}
+
+#nav-crosshair::before,
+#nav-crosshair::after,
+.mobile-pin-crosshair::before,
+.mobile-pin-crosshair::after {
+  content: '';
+  position: absolute;
+  background: #fff;
+}
+
+#nav-crosshair::before,
+.mobile-pin-crosshair::before {
+  top: 50%;
+  left: 0;
+  width: 100%;
+  height: 2px;
+  margin-top: -1px;
+}
+
+#nav-crosshair::after,
+.mobile-pin-crosshair::after {
+  left: 50%;
+  top: 0;
+  width: 2px;
+  height: 100%;
+  margin-left: -1px;
+}
+
 /* Cursor */
 .maplibregl-canvas {
   cursor: grab;
+}
+
+body.grabbing,
+body.grabbing .maplibregl-canvas {
+  cursor: grabbing;
+}
+
+/* Directional Nav Cursors */
+body.nav-n,
+body.nav-n .maplibregl-canvas {
+  cursor: n-resize !important;
+}
+
+body.nav-e,
+body.nav-e .maplibregl-canvas {
+  cursor: e-resize !important;
+}
+
+body.nav-s,
+body.nav-s .maplibregl-canvas {
+  cursor: s-resize !important;
+}
+
+body.nav-w,
+body.nav-w .maplibregl-canvas {
+  cursor: w-resize !important;
 }
 
 

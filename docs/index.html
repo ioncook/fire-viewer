@@ -98,13 +98,6 @@
             </select>
           </div>
           <div class="setting-row">
-            <span>Projection</span>
-            <select id="projection-select">
-              <option value="mercator">Flat (Mercator)</option>
-              <option value="globe">Globe</option>
-            </select>
-          </div>
-          <div class="setting-row">
             <span>Basemap</span>
             <select id="basemap">
               <option value="satellite" selected>Satellite</option>
@@ -144,8 +137,8 @@
             <select id="borders-select">
               <option value="off">Off</option>
               <option value="national">National</option>
-              <option value="state">Subnational</option>
-              <option value="county" selected>County</option>
+              <option value="state" selected>Subnational</option>
+              <option value="county">County</option>
             </select>
           </div>
         </div>
@@ -153,6 +146,7 @@
     </div>
   </div>
 
+  <div id="nav-crosshair"></div>
   <div id="map">
     <div class="legend-container">
       <div id="layer-title">By Decade</div>
@@ -174,7 +168,7 @@
 
   <script src="https://unpkg.com/maplibre-gl@^5.0.0/dist/maplibre-gl.js"></script>
   <script src="https://unpkg.com/pmtiles@3.2.1/dist/pmtiles.js"></script>
-  <script src="app.js?v=24"></script>
+  <script src="app.js?v=39"></script>
 </body>
 
 </html>
